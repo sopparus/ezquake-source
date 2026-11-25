@@ -22,6 +22,7 @@ typedef struct texture_flag_s {
 	texture_ref ref;
 	int subsequent;
 	int flags;
+	int luma_copied;    // texture types whose array already holds this texture's luma
 
 	texture_array_ref_t array_ref[TEXTURETYPES_COUNT];
 } texture_flag_t;

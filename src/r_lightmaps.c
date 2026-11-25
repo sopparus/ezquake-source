@@ -920,26 +920,48 @@ void R_BuildLightmaps(void)
 		// assign in order based on texture and then by size
 		if (r_lightmap_packbytexture.integer) {
 			msurface_t** surfaces = Q_malloc(m->numsurfaces * sizeof(msurface_t*));
+			int* texture_first = Q_malloc((m->numtextures + 1) * sizeof(int));
+			int* texture_fill = Q_malloc((m->numtextures + 1) * sizeof(int));
+			int* by_texture = Q_malloc(max(m->numsurfaces, 1) * sizeof(int));
+
+			// group the surfaces by texture once, keeping their order within each texture
+			for (i = 0; i < m->numsurfaces; i++) {
+				int miptex = m->surfaces[i].texinfo->miptex;
+
+				if (miptex >= 0 && miptex < m->numtextures) {
+					texture_first[miptex + 1]++;
+				}
+			}
+			for (t = 0; t < m->numtextures; ++t) {
+				texture_first[t + 1] += texture_first[t];
+			}
+			memcpy(texture_fill, texture_first, (m->numtextures + 1) * sizeof(int));
+			for (i = 0; i < m->numsurfaces; i++) {
+				int miptex = m->surfaces[i].texinfo->miptex;
+
+				if (miptex >= 0 && miptex < m->numtextures) {
+					by_texture[texture_fill[miptex]++] = i;
+				}
+			}
 
 			for (t = 0; t < m->numtextures; ++t) {
 				int surface_count = 0;
+				int k;
 
 				// create list of surfaces that need processed for this texture
-				for (i = 0; i < m->numsurfaces; i++) {
-					qbool isTurb = (m->surfaces[i].flags & SURF_DRAWTURB);
-					qbool isSky = (m->surfaces[i].flags & SURF_DRAWSKY);
+				for (k = texture_first[t]; k < texture_first[t + 1]; k++) {
+					msurface_t* surf = &m->surfaces[by_texture[k]];
+					qbool isTurb = (surf->flags & SURF_DRAWTURB);
+					qbool isSky = (surf->flags & SURF_DRAWSKY);
 
-					if (m->surfaces[i].texinfo->miptex != t) {
+					if (isSky || surf->lightmaptexturenum >= 0) {
 						continue;
 					}
-					if (isSky || m->surfaces[i].lightmaptexturenum >= 0) {
-						continue;
-					}
-					if (!isTurb && (m->surfaces[i].texinfo->flags & TEX_SPECIAL)) {
+					if (!isTurb && (surf->texinfo->flags & TEX_SPECIAL)) {
 						continue;
 					}
 
-					surfaces[surface_count++] = &m->surfaces[i];
+					surfaces[surface_count++] = surf;
 				}
 
 				// sort, biggest first
@@ -957,6 +979,9 @@ void R_BuildLightmaps(void)
 			}
 
 			Q_free(surfaces);
+			Q_free(texture_first);
+			Q_free(texture_fill);
+			Q_free(by_texture);
 		}
 
 		// Double-check: go through all textures again

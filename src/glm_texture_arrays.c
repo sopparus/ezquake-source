@@ -135,7 +135,7 @@ static void GL_DeleteExistingTextureArrays(qbool delete_textures)
 	}
 }
 
-static qbool GL_SkipTexture(model_t* mod, texture_t* tx);
+static qbool GL_SkipTexture(model_t* mod, int index);
 
 static GLubyte* tempTextureBuffer;
 static GLubyte* emptyTextureBuffer;
@@ -253,7 +253,7 @@ static void GL_FlagTexturesForModel(model_t* mod)
 				texture_t* tx = mod->textures[i];
 				texture_type type = mod->isworldmodel ? TEXTURETYPES_WORLDMODEL : TEXTURETYPES_BRUSHMODEL;
 
-				if (GL_SkipTexture(mod, tx) || !R_TextureReferenceIsValid(tx->gl_texturenum)) {
+				if (GL_SkipTexture(mod, i) || !R_TextureReferenceIsValid(tx->gl_texturenum)) {
 					continue;
 				}
 
@@ -275,7 +275,51 @@ static void GL_FlagTexturesForModel(model_t* mod)
 	}
 }
 
-static qbool GL_SkipTexture(model_t* mod, texture_t* tx)
+// Inline models share the world's texture and texinfo lists, so the skip test (a scan of
+// every texinfo) is worked out once per list, not once per model
+static struct {
+	mtexinfo_t* texinfo;
+	int numtexinfo;
+	texture_t** textures;
+	int numtextures;
+	qbool* skip;
+} skip_cache;
+
+static void GLM_ClearSkipCache(void)
+{
+	Q_free(skip_cache.skip);
+	memset(&skip_cache, 0, sizeof(skip_cache));
+}
+
+static qbool GL_SkipTextureUncached(model_t* mod, texture_t* tx);
+
+// Should the model's texture number 'index' stay out of the texture arrays?
+static qbool GL_SkipTexture(model_t* mod, int index)
+{
+	int i;
+	texture_t* tx = mod->textures[index];
+
+	if (!tx || !tx->loaded) {
+		return true;
+	}
+
+	if (!skip_cache.skip || skip_cache.texinfo != mod->texinfo || skip_cache.numtexinfo != mod->numtexinfo ||
+		skip_cache.textures != mod->textures || skip_cache.numtextures != mod->numtextures) {
+		GLM_ClearSkipCache();
+		skip_cache.skip = Q_malloc(max(mod->numtextures, 1) * sizeof(qbool));
+		for (i = 0; i < mod->numtextures; ++i) {
+			skip_cache.skip[i] = GL_SkipTextureUncached(mod, mod->textures[i]);
+		}
+		skip_cache.texinfo = mod->texinfo;
+		skip_cache.numtexinfo = mod->numtexinfo;
+		skip_cache.textures = mod->textures;
+		skip_cache.numtextures = mod->numtextures;
+	}
+
+	return skip_cache.skip[index];
+}
+
+static qbool GL_SkipTextureUncached(model_t* mod, texture_t* tx)
 {
 	int j;
 
@@ -298,28 +342,52 @@ static qbool GL_SkipTexture(model_t* mod, texture_t* tx)
 	return true;
 }
 
+// Latest texture seen in each array during a pass over a model's textures, so finding the
+// previous texture in the same array is a lookup, not a rescan: maps can have hundreds of
+// textures and every inline model walks the world's whole list.
+static int array_seen_pass[MAX_GLTEXTURES];
+static int array_seen_texture[MAX_GLTEXTURES];
+static int array_seen_current_pass;
+
+static void GLM_ArraySeenStartPass(void)
+{
+	if (++array_seen_current_pass <= 0) {
+		memset(array_seen_pass, 0, sizeof(array_seen_pass));
+		array_seen_current_pass = 1;
+	}
+}
+
+// Returns the latest earlier texture in the same array (-1 if none), then records this one
+static int GLM_ArraySeenSwap(texture_ref array, int texture_index)
+{
+	int prev = -1;
+
+	if (array.index < MAX_GLTEXTURES) {
+		if (array_seen_pass[array.index] == array_seen_current_pass) {
+			prev = array_seen_texture[array.index];
+		}
+		array_seen_pass[array.index] = array_seen_current_pass;
+		array_seen_texture[array.index] = texture_index;
+	}
+	return prev;
+}
+
 static int GLM_CountTextureArrays(model_t* mod)
 {
-	int i, j;
+	int i;
 	int num_arrays = 0;
 
+	GLM_ArraySeenStartPass();
 	for (i = 0; i < mod->numtextures; ++i) {
 		texture_t* tex = mod->textures[i];
-		qbool seen_prev = false;
+		int prev;
 
-		if (!tex || !tex->loaded || !R_TextureReferenceIsValid(tex->gl_texture_array)) {
+		if (!tex) {
 			continue;
 		}
 
-		for (j = 0; j < i; ++j) {
-			texture_t* prev_tex = mod->textures[j];
-			if (prev_tex && R_TextureReferenceEqual(prev_tex->gl_texture_array, tex->gl_texture_array)) {
-				seen_prev = true;
-				break;
-			}
-		}
-
-		if (!seen_prev) {
+		prev = GLM_ArraySeenSwap(tex->gl_texture_array, i);
+		if (tex->loaded && R_TextureReferenceIsValid(tex->gl_texture_array) && prev < 0) {
 			++num_arrays;
 		}
 	}
@@ -329,32 +397,28 @@ static int GLM_CountTextureArrays(model_t* mod)
 
 static void GLM_SetTextureArrays(model_t* mod)
 {
-	int i, j;
+	int i;
 	int num_arrays = 0;
 
+	GLM_ArraySeenStartPass();
 	for (i = 0; i < mod->numtextures; ++i) {
 		texture_t* tex = mod->textures[i];
-		qbool seen_prev = false;
+		int prev;
 
 		if (!tex) {
 			continue;
 		}
 
 		tex->next_same_size = -1;
+		prev = GLM_ArraySeenSwap(tex->gl_texture_array, i);
 		if (!tex->loaded || !R_TextureReferenceIsValid(tex->gl_texture_array)) {
 			continue;
 		}
 
-		for (j = i - 1; j >= 0; --j) {
-			texture_t* prev_tex = mod->textures[j];
-			if (prev_tex && R_TextureReferenceEqual(prev_tex->gl_texture_array, tex->gl_texture_array)) {
-				seen_prev = true;
-				prev_tex->next_same_size = i;
-				break;
-			}
+		if (prev >= 0) {
+			mod->textures[prev]->next_same_size = i;
 		}
-
-		if (!seen_prev) {
+		else {
 			mod->texture_array_first[num_arrays] = i;
 			mod->texture_arrays[num_arrays] = tex->gl_texture_array;
 			mod->textures[i]->size_start = true;
@@ -442,7 +506,7 @@ static void GL_ImportTexturesForModel(model_t* mod)
 			texture_t* tx = mod->textures[i];
 			texture_array_ref_t* array_ref;
 
-			if (GL_SkipTexture(mod, tx) || !R_TextureReferenceIsValid(tx->gl_texturenum)) {
+			if (GL_SkipTexture(mod, i) || !R_TextureReferenceIsValid(tx->gl_texturenum)) {
 				continue;
 			}
 
@@ -454,7 +518,13 @@ static void GL_ImportTexturesForModel(model_t* mod)
 
 			// fb has to be the same size and will be subsequent
 			if (R_TextureReferenceIsValid(tx->fb_texturenum)) {
-				GL_AddTextureToArray(array_ref->ref, array_ref->index + 1, tx->fb_texturenum, false);
+				texture_flag_t* base = &texture_flags[tx->gl_texturenum.index];
+
+				// Inline models share the world's texture list, so copy each luma once
+				if (!(base->luma_copied & (1 << type))) {
+					GL_AddTextureToArray(array_ref->ref, array_ref->index + 1, tx->fb_texturenum, false);
+					base->luma_copied |= (1 << type);
+				}
 
 				// flag so we delete the 2d version later
 				texture_flags[tx->fb_texturenum.index].flags |= (1 << type);
@@ -572,6 +642,7 @@ void GLM_BuildCommonTextureArrays(qbool vid_restart)
 
 	GL_DeleteExistingTextureArrays(!vid_restart);
 	R_ClearModelTextureData();
+	GLM_ClearSkipCache();
 
 	if (cls.state == ca_disconnected) {
 		return;
@@ -694,6 +765,7 @@ void GLM_BuildCommonTextureArrays(qbool vid_restart)
 	Q_free(tempTextureBuffer);
 	Q_free(emptyTextureBuffer);
 	emptyTextureBufferSize = tempTextureBufferSize = 0;
+	GLM_ClearSkipCache();
 }
 
 #endif // #ifdef RENDERER_OPTION_MODERN_OPENGL
