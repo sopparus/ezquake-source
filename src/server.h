@@ -611,7 +611,8 @@ typedef enum {DEST_NONE, DEST_FILE, DEST_BUFFEREDFILE, DEST_STREAM} desttype_t;
 typedef struct mvddest_s
 {
 	qbool error; //disables writers, quit ASAP.
-	qbool info_error; // writing the accompanying .txt failed
+	qbool info_error; // writing the accompanying .txt failed, it may be damaged
+	qbool info_missing; // a demoinfoadd ** import failed before writing anything
 
 	desttype_t desttype;
 

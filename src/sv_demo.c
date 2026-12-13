@@ -153,9 +153,33 @@ static void sv_demoDir_OnChange(cvar_t *cvar, char *value, qbool *cancel)
 	}
 }
 
+/* The staging directory must be a real directory below sv_demoDir: "." or an
+ * empty segment would record straight into sv_demoDir. "" records in place. */
+static qbool SV_DemoTmpDirIsValid(const char *value)
+{
+	const char *segment = value;
+
+	if (!*value)
+		return true;
+	if (FS_UnsafeFilename(value) || FS_HasAmbiguousWindowsPath(value))
+		return false;
+	for (;;) {
+		size_t length = strcspn(segment, "/\\");
+
+		if (!length) // only a single trailing separator may end the path
+			return !*segment;
+		if (length == 1 && *segment == '.')
+			return false;
+		segment += length;
+		if (!*segment)
+			return true;
+		segment++;
+	}
+}
+
 static void sv_demoTmpDir_OnChange(cvar_t *cvar, char *value, qbool *cancel)
 {
-	if (*value && (FS_UnsafeFilename(value) || FS_HasAmbiguousWindowsPath(value))) {
+	if (!SV_DemoTmpDirIsValid(value)) {
 		*cancel = true;
 		Con_Printf("%s requires a directory below sv_demoDir.\n", cvar->name);
 	}
@@ -326,7 +350,8 @@ static qbool SV_FinishRecordFile(mvddest_t *d)
 	if (!SV_CloseRecordFile(d) || d->error)
 		return false;
 
-	if (d->info_error || ((int)sv_demotxt.value && !SV_WriteRecordTxt(d->record_path))) {
+	if (d->info_error || d->info_missing
+		|| ((int)sv_demotxt.value && !SV_WriteRecordTxt(d->record_path))) {
 		Con_Printf("Couldn't write demo info for %s\n", d->record_path);
 		return false;
 	}
@@ -352,12 +377,42 @@ static qbool SV_FinishRecordFile(mvddest_t *d)
 	return true;
 }
 
+// SV_MVDStop flushes, closes and reports every output itself.
+static qbool mvd_stopping;
+
+static qbool DestOverMaxSize(const mvddest_t *d)
+{
+	return d->desttype != DEST_STREAM && (unsigned int)sv_demoMaxSize.value
+		&& d->totalsize > (unsigned int)sv_demoMaxSize.value * 1024;
+}
+
+// A dropped file is never published. Count it to tell the players why.
+static void DestDrop(mvddest_t *d, int *capped, int *lost)
+{
+	if (d->record_path && !mvd_stopping) {
+		if (DestOverMaxSize(d))
+			(*capped)++;
+		else
+			(*lost)++;
+	}
+	DestClose(d, false);
+}
+
+// Broadcast only once the destination list is consistent again.
+static void DestReportDropped(int capped, int lost)
+{
+	if (capped)
+		SV_BroadcastPrintf(PRINT_CHAT, "Server recording stopped\nMax demo size exceeded\n");
+	if (lost)
+		SV_BroadcastPrintf(PRINT_CHAT, "Error in MVD recording, demo not saved\n");
+}
+
 //
 // complete - just force flush for cached dests (dest->desttype == DEST_BUFFEREDFILE)
 //
 void DestFlush (qbool complete)
 {
-	int len;
+	int len, capped = 0, lost = 0;
 	double now;
 	mvddest_t *d, *t;
 
@@ -371,11 +426,13 @@ void DestFlush (qbool complete)
 		d = demo.dest;
 		demo.dest = d->nextdest;
 
-		DestClose(d, false);
+		DestDrop(d, &capped, &lost);
 
 		if (!demo.dest)
 		{
-			SV_MVDStop(reason, false);
+			DestReportDropped(capped, lost);
+			if (!mvd_stopping)
+				SV_MVDStop(reason, false);
 			return;
 		}
 	}
@@ -383,11 +440,7 @@ void DestFlush (qbool complete)
 	for (d = demo.dest; d; d = d->nextdest)
 	{
 		// Check if demo total size is exceeded, stream dests are not limited.
-		qbool total_size_check = (
-			d->desttype != DEST_STREAM &&
-			(unsigned int)sv_demoMaxSize.value &&
-			d->totalsize > ((unsigned int)sv_demoMaxSize.value * 1024)
-		);
+		qbool total_size_check = DestOverMaxSize(d);
 
 		switch(d->desttype)
 		{
@@ -484,9 +537,11 @@ void DestFlush (qbool complete)
 			t = d->nextdest;
 			d->nextdest = t->nextdest;
 
-			DestClose(t, false);
+			DestDrop(t, &capped, &lost);
 		}
 	}
+
+	DestReportDropped(capped, lost);
 }
 
 static void SV_AddLastDemo(const char *name);
@@ -1205,7 +1260,12 @@ static mvddest_t *SV_InitRecordFile (char *name, const char *filename, const cha
 	file = final_name ? Sys_FOpenExclusive(name) : fopen(name, "wb");
 	if (!file)
 	{
-		Con_Printf ("ERROR: couldn't open \"%s\"\n", name);
+		// Another server sharing the directory may be recording it, or a
+		// recording that was never finished was left there.
+		if (final_name && errno == EEXIST)
+			Con_Printf("ERROR: \"%s\" is in use by an unfinished recording, use another name or easyrecord\n", name);
+		else
+			Con_Printf ("ERROR: couldn't open \"%s\"\n", name);
 		return NULL;
 	}
 
@@ -1291,11 +1351,10 @@ stop recording a demo
 */
 void SV_MVDStop (mvd_stop_t reason, qbool mvdonly)
 {
-	static qbool instop = false;
+	int numclosed, numfiles = 0;
+	mvddest_t *d;
 
-	int numclosed;
-
-	if (instop)
+	if (mvd_stopping)
 	{
 		Con_Printf("SV_MVDStop: recursion\n");
 		return;
@@ -1307,7 +1366,11 @@ void SV_MVDStop (mvd_stop_t reason, qbool mvdonly)
 		goto out;
 	}
 
-	instop = true; // SET TO TRUE, DON'T FORGET SET TO FALSE ON RETURN
+	mvd_stopping = true; // SET TO TRUE, DON'T FORGET SET TO FALSE ON RETURN
+
+	for (d = demo.dest; d; d = d->nextdest)
+		if (d->record_path)
+			numfiles++;
 
 	if (reason == MVD_FINISH) {
 		// During stop the recursion guard suppresses nested stop requests.
@@ -1337,10 +1400,12 @@ void SV_MVDStop (mvd_stop_t reason, qbool mvdonly)
 		SV_BroadcastPrintf(PRINT_CHAT, "QTV disconnected\n");
 	else if (reason == MVD_CANCEL && !sv_silentrecord.value)
 		SV_BroadcastPrintf(PRINT_CHAT, "Server recording canceled%s\n", numclosed > 0 ? ", demo removed" : "");
+	else if ((reason == MVD_FINISH || reason == MVD_INTERRUPT) && numclosed < numfiles)
+		SV_BroadcastPrintf(PRINT_CHAT, "Server recording stopped, demo not saved\n");
 	else if (reason == MVD_FINISH && numclosed && !sv_silentrecord.value)
 		SV_BroadcastPrintf(PRINT_CHAT, "Server recording completed\n");
 
-	instop = false;
+	mvd_stopping = false;
 
 out:
 	// Free the recorder's CSQC delta state only when the recorder is really
@@ -1590,6 +1655,10 @@ static void SV_MVD_StartFile(const char *filename)
 
 	if (sv.demo_format < 0) {
 		Con_Printf("Cannot record: selected MVD format is unsupported.\n");
+		return;
+	}
+	if (!SV_DemoTmpDirIsValid(sv_demoTmpDir.string)) {
+		Con_Printf("Cannot record: sv_demoTmpDir must be a directory below sv_demoDir.\n");
 		return;
 	}
 	if (!SV_FormatDemoPath(final_name, sizeof(final_name), sv_demoDir.string, filename)

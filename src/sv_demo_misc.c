@@ -710,6 +710,11 @@ static qbool SV_MVDRemoveRecording(const char *name, qbool published_only)
 
 		if (!d->name || (published_only && d->final_path) || strcmp(d->name, name))
 			continue;
+		if (demo.dest == d && !d->nextdest) {
+			// the only output: a cancel removes it and tells the players
+			SV_MVDStop(MVD_CANCEL, true);
+			return true;
+		}
 		*link = d->nextdest;
 		DestClose(d, true);
 		if (!demo.dest)
@@ -902,10 +907,12 @@ static qbool SV_DemoInfoTxtPath(const char *demonum, qbool active, char *path, s
 
 void SV_MVDInfoAdd_f (void)
 {
-	char *args, path[MAX_OSPATH];
+	char *args, path[MAX_OSPATH], src_path[MAX_OSPATH];
+	byte *buf = NULL;
+	size_t sz = 0;
 	FILE *f;
 	mvddest_t *active;
-	qbool current, success = false;
+	qbool current, import, opened = false, success = false;
 
 	if (Cmd_Argc() < 3)
 	{
@@ -913,46 +920,47 @@ void SV_MVDInfoAdd_f (void)
 		return;
 	}
 
-	current = !strcmp(Cmd_Argv(1), "*") || !strcmp(Cmd_Argv(1), "**");
+	import = !strcmp(Cmd_Argv(1), "**");
+	current = import || !strcmp(Cmd_Argv(1), "*");
 	active = current ? SV_MVDActiveFile() : NULL;
 	if (!SV_DemoInfoTxtPath(Cmd_Argv(1), current, path, sizeof(path))) {
 		goto done;
 	}
 
-	if ((f = fopen(path, !strcmp(Cmd_Argv(1), "**") ? "a+b" : "a+t")) == NULL)
+	if (import)
+	{
+		// read the whole input before touching the demo's .txt
+		FILE *src;
+
+		snprintf(src_path, sizeof(src_path), "%s/%s", fs_gamedir, Cmd_Argv(2));
+
+		if ((src = fopen(src_path, "rb")) == NULL)
+		{
+			Con_Printf("failed to open input file\n");
+			goto done;
+		}
+		buf = Q_malloc(MAX_DEMOINFO_SIZE);
+		sz = fread(buf, 1, MAX_DEMOINFO_SIZE, src);
+		if (!sz || fgetc(src) != EOF || ferror(src)) {
+			Con_Printf("failed to read, empty or oversized input file\n");
+			fclose(src);
+			goto done;
+		}
+		fclose(src);
+	}
+
+	if ((f = fopen(path, import ? "a+b" : "a+t")) == NULL)
 	{
 		Con_Printf("failed to open the file\n");
 		goto done;
 	}
+	opened = true;
 
-	if (!strcmp(Cmd_Argv(1), "**"))
+	if (import)
 	{
-		// put content of one file to another
-		FILE *src;
-
-		snprintf(path, MAX_OSPATH, "%s/%s", fs_gamedir, Cmd_Argv(2));
-
-		if ((src = fopen(path, "rb")) == NULL) // open src
-		{
-			Con_Printf("failed to open input file\n");
-		}
-		else
-		{
-			byte buf[MAX_DEMOINFO_SIZE];
-			size_t sz = fread((void*)buf, 1, sizeof(buf), src); // read from src
-
-			if (!sz || fgetc(src) != EOF || ferror(src)) {
-				Con_Printf("failed to read, empty or oversized input file\n");
-			}
-			else {
-				// write to f
-				success = fwrite(buf, 1, sz, f) == sz;
-				if (!success) {
-					Con_Printf("failed write to file\n");
-				}
-			}
-
-			fclose(src); // close src
+		success = fwrite(buf, 1, sz, f) == sz;
+		if (!success) {
+			Con_Printf("failed write to file\n");
 		}
 	}
 	else
@@ -972,8 +980,20 @@ void SV_MVDInfoAdd_f (void)
 		success = false;
 
 done:
-	if (!success && active)
-		active->info_error = true;
+	if (buf) {
+		Q_free(buf);
+	}
+	if (active) {
+		// A complete import repairs one that failed before writing anything.
+		// Anything that may have written part of the .txt, or lost an info
+		// line, keeps the demo from being published.
+		if (import && success)
+			active->info_missing = false;
+		else if (import && !opened)
+			active->info_missing = true;
+		else if (!success)
+			active->info_error = true;
+	}
 
 	// force cache rebuild.
 	FS_FlushFSHash();
@@ -1060,7 +1080,9 @@ void SV_MVDEmbedInfo_f(void)
 		}
 	}
 
-	Q_free(buf);
+	if (buf) {
+		Q_free(buf);
+	}
 }
 
 void SV_MVDInfoRemove_f (void)
