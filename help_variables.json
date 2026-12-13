@@ -20053,6 +20053,13 @@
       "group-id": "43",
       "type": "string"
     },
+    "sv_demoTmpDir": {
+      "default": ".recording",
+      "desc": "Directory below sv_demoDir that demos are recorded into. A demo is moved into sv_demoDir, with its .txt, once the recording completes.",
+      "group-id": "43",
+      "remarks": "Nothing that lists sv_demoDir (QTV, demo lists, downloads) sees a demo that is still being written or that a crashed server left behind; the partial file stays in this directory. Demos cut at sv_demoMaxSize are moved like finished ones. Empty records in sv_demoDir directly, as before.",
+      "type": "string"
+    },
     "sv_demoUseCache": {
       "group-id": "43",
       "type": ""

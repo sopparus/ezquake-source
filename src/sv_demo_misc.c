@@ -467,7 +467,8 @@ void SV_DemoList (qbool use_regex)
 	{
 		i = files[j];
 
-		if ((d = DestByName(list[i - 1].name)))
+		// A recording in sv_demoTmpDir is not in this list, whatever its name.
+		if ((d = DestByName(list[i - 1].name)) && !d->final_path)
 			Con_Printf("*%4d: %s (%dk)\n", i, list[i - 1].name, d->totalsize / 1024);
 		else
 			Con_Printf("%4d: %s (%dk)\n", i, list[i - 1].name, list[i - 1].size / 1024);
@@ -477,6 +478,8 @@ void SV_DemoList (qbool use_regex)
 	{
 		if (d->desttype == DEST_STREAM)
 			continue; // streams are not saved on to HDD, so inogre it...
+		if (d->final_path)
+			Con_Printf("*rec: %s (%dk)\n", d->name, d->totalsize / 1024);
 		dir.size += d->totalsize;
 	}
 

@@ -611,6 +611,7 @@ typedef enum {DEST_NONE, DEST_FILE, DEST_BUFFEREDFILE, DEST_STREAM} desttype_t;
 typedef struct mvddest_s
 {
 	qbool error; //disables writers, quit ASAP.
+	qbool size_capped; // dropped at sv_demoMaxSize: the demo is cut, not broken
 
 	desttype_t desttype;
 
@@ -619,6 +620,7 @@ typedef struct mvddest_s
 
 	char *record_path; // owns the path used to open the MVD file
 	char *record_relpath; // owns the game-relative path passed to the finish script
+	char *final_path; // owns where record_path moves when the recording completes, NULL to record in place
 	char *name; // basename within record_path
 
 	char *cache;
@@ -1221,6 +1223,7 @@ extern cvar_t	sv_demoMaxDirSize;
 extern cvar_t	sv_demoClearOld;
 extern cvar_t	sv_demoDir;
 extern cvar_t	sv_demoDirAlt;
+extern cvar_t	sv_demoTmpDir;
 const char *SV_DemoPathRoot(const char **directory);
 char *SV_DemoDirPath(void);
 qbool SV_FormatDemoPath(char *path, size_t size, const char *directory, const char *filename);
