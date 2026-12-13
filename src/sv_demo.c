@@ -33,6 +33,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 
 static void sv_demoDir_OnChange(cvar_t *cvar, char *value, qbool *cancel);
+static void sv_demoTmpDir_OnChange(cvar_t *cvar, char *value, qbool *cancel);
 static void OnChange_demo_format(cvar_t *var, char *value, qbool *cancel);
 static void OnChange_qtv_stream_max_queue_size(cvar_t *var, char *value, qbool *cancel);
 
@@ -45,6 +46,10 @@ cvar_t  sv_demoMaxDirSize   = {"sv_demoMaxDirSize", "102400"};
 cvar_t  sv_demoClearOld     = {"sv_demoClearOld",   "0"};
 cvar_t  sv_demoDir          = {"sv_demoDir",        "demos", 0, sv_demoDir_OnChange};
 cvar_t  sv_demoDirAlt       = {"sv_demoDirAlt",     "", 0, sv_demoDir_OnChange };
+// Demos are written below sv_demoDir/sv_demoTmpDir and moved into sv_demoDir
+// once complete, so nothing listing sv_demoDir sees a partial demo. Empty
+// records in place.
+cvar_t  sv_demoTmpDir       = {"sv_demoTmpDir",     ".recording", 0, sv_demoTmpDir_OnChange};
 cvar_t  sv_demofps          = {"sv_demofps",        "77"};
 cvar_t  sv_demoIdlefps      = {"sv_demoIdlefps",    "10"};
 cvar_t  sv_demoPings        = {"sv_demopings",      "3"};
@@ -143,6 +148,19 @@ static void sv_demoDir_OnChange(cvar_t *cvar, char *value, qbool *cancel)
 		*cancel = true;
 		Con_Printf("%s requires a relative demo directory.\n", cvar->name);
 	}
+}
+
+static void sv_demoTmpDir_OnChange(cvar_t *cvar, char *value, qbool *cancel)
+{
+	if (*value && (FS_UnsafeFilename(value) || FS_HasAmbiguousWindowsPath(value))) {
+		*cancel = true;
+		Con_Printf("%s requires a directory below sv_demoDir.\n", cvar->name);
+	}
+}
+
+static char *SV_DemoTmpDirPath(void)
+{
+	return va("%s/%s", SV_DemoDirPath(), sv_demoTmpDir.string);
 }
 
 // { MVD writing functions, just wrappers
@@ -254,8 +272,65 @@ qbool DestClose (mvddest_t *d, qbool destroyfiles)
 
 	Q_free(d->record_path);
 	Q_free(d->record_relpath);
+	Q_free(d->final_path);
 	Q_free(d);
 	return success;
+}
+
+static qbool SV_RenameRecordFile(char *from, char *to)
+{
+	FS_CreatePath(to);
+	if (rename(from, to) == 0)
+		return true;
+#ifdef _WIN32
+	// rename() does not replace an existing file on Windows; recording over a
+	// name has always replaced the old demo.
+	if (errno == EEXIST || errno == EACCES) {
+		Sys_remove(to);
+		return rename(from, to) == 0;
+	}
+#endif
+	return false;
+}
+
+/* Publish a finished recording: the .txt first, so it is there when the .mvd appears. */
+static qbool SV_FinishRecordFile(char *record_path, char *final_path)
+{
+	char from[MAX_OSPATH * 7], to[MAX_OSPATH * 7];
+
+	strlcpy(from, SV_RecordTxtPath(record_path), sizeof(from));
+	strlcpy(to, SV_RecordTxtPath(final_path), sizeof(to));
+	if (!SV_RenameRecordFile(from, to) && errno != ENOENT) {
+		Con_Printf("Couldn't move %s to %s: %s\n", from, to, strerror(errno));
+	}
+
+	if (!SV_RenameRecordFile(record_path, final_path)) {
+		Con_Printf("Couldn't move %s to %s: %s\n", record_path, final_path, strerror(errno));
+		return false;
+	}
+
+	return true;
+}
+
+/* Close a destination dropped by DestFlush. A demo cut at sv_demoMaxSize is
+ * published as before; one that failed to write stays in sv_demoTmpDir. */
+static void DestCloseDropped(mvddest_t *d)
+{
+	char *record_path = NULL, *final_path = NULL;
+
+	if (d->size_capped && d->final_path) {
+		record_path = Q_strdup(d->record_path);
+		final_path = Q_strdup(d->final_path);
+	}
+
+	DestClose(d, false);
+
+	if (final_path) {
+		SV_FinishRecordFile(record_path, final_path);
+		Q_free(record_path);
+		Q_free(final_path);
+		FS_FlushFSHash();
+	}
 }
 
 //
@@ -275,7 +350,7 @@ void DestFlush (qbool complete)
 		d = demo.dest;
 		demo.dest = d->nextdest;
 
-		DestClose(d, false);
+		DestCloseDropped(d);
 
 		if (!demo.dest)
 		{
@@ -379,6 +454,7 @@ void DestFlush (qbool complete)
 		{
 			Sys_Printf("DestFlush: sv_demoMaxSize = %dKiB trigger for dest\n", (int)sv_demoMaxSize.value);
 			d->error = true;
+			d->size_capped = true;
 		}
 
 		while (d->nextdest && d->nextdest->error)
@@ -386,7 +462,7 @@ void DestFlush (qbool complete)
 			t = d->nextdest;
 			d->nextdest = t->nextdest;
 
-			DestClose(t, false);
+			DestCloseDropped(t);
 		}
 	}
 }
@@ -408,8 +484,14 @@ static int DestCloseAllFlush (qbool destroyfiles, qbool mvdonly)
 
 		if (!mvdonly || d->desttype != DEST_STREAM)
 		{
-			// DestClose frees the recording path before the finish script runs.
+			// DestClose frees the recording paths before the finish script runs.
 			char *relpath = d->record_relpath ? Q_strdup(d->record_relpath) : NULL;
+			char *record_path = NULL, *final_path = NULL;
+
+			if (!destroyfiles && d->final_path) {
+				record_path = Q_strdup(d->record_path);
+				final_path = Q_strdup(d->final_path);
+			}
 
 			if (!destroyfiles && d->record_path && (int)sv_demotxt.value) {
 				SV_WriteRecordTxt(d->record_path);
@@ -420,6 +502,16 @@ static int DestCloseAllFlush (qbool destroyfiles, qbool mvdonly)
 				remove_failed = true;
 			}
 			numclosed++;
+
+			if (final_path) {
+				if (!SV_FinishRecordFile(record_path, final_path)) {
+					// The demo stays in sv_demoTmpDir; don't run the script on a missing file.
+					Q_free(relpath);
+				}
+				Q_free(record_path);
+				Q_free(final_path);
+				FS_FlushFSHash();
+			}
 
 			if (relpath) {
 				SV_RunOnRecordFinish(relpath, destroyfiles);
@@ -1106,7 +1198,7 @@ void SV_MVD_ConfigureMap(void)
 SV_InitRecord
 ====================
 */
-static mvddest_t *SV_InitRecordFile (char *name, const char *filename)
+static mvddest_t *SV_InitRecordFile (char *name, const char *filename, const char *final_name)
 {
 	char advertised_name[MAX_INFO_KEY];
 	mvddest_t *dst;
@@ -1124,6 +1216,7 @@ static mvddest_t *SV_InitRecordFile (char *name, const char *filename)
 	dst = (mvddest_t*) Q_malloc (sizeof(mvddest_t));
 	dst->record_path = Q_strdup(name);
 	dst->record_relpath = Q_strdup_printf("%s/%s", sv_demoDir.string, filename);
+	dst->final_path = final_name ? Q_strdup(final_name) : NULL;
 	dst->name = strrchr(dst->record_path, '/') + 1;
 
 	if (!(int)sv_demoUseCache.value)
@@ -1146,6 +1239,13 @@ static mvddest_t *SV_InitRecordFile (char *name, const char *filename)
 		                    (dst->desttype == DEST_BUFFEREDFILE) ? "memory" : "disk", dst->name);
 	strlcpy(advertised_name, dst->name, sizeof(advertised_name));
 	Cvar_SetROM(&serverdemo, advertised_name);
+
+	if (dst->final_path) {
+		// A crashed recording may have left a .txt here; don't append to it.
+		Sys_remove(SV_RecordTxtPath(dst->record_path));
+		if (!(int)sv_demotxt.value)
+			Sys_remove(SV_RecordTxtPath(dst->final_path));
+	}
 
 	if ((int)sv_demotxt.value)
 		SV_WriteRecordTxt(dst->record_path);
@@ -1546,18 +1646,22 @@ qbool SV_MVD_Record (mvddest_t *dest, qbool mapchange)
 /* Admit file recording before allocating its file/cache; own failed starts. */
 static void SV_MVD_StartFile(const char *filename)
 {
-	char name[MAX_OSPATH * 7];
+	char name[MAX_OSPATH * 7], final_name[MAX_OSPATH * 7];
+	qbool use_tmp = sv_demoTmpDir.string[0] != '\0';
 	mvddest_t *dest;
 
 	if (sv.demo_format < 0) {
 		Con_Printf("Cannot record: selected MVD format is unsupported.\n");
 		return;
 	}
-	if (!SV_FormatDemoPath(name, sizeof(name), sv_demoDir.string, filename)) {
+	if (!SV_FormatDemoPath(final_name, sizeof(final_name), sv_demoDir.string, filename)
+		|| (use_tmp && !SV_FormatDemoPath(name, sizeof(name), sv_demoDir.string,
+			va("%s/%s", sv_demoTmpDir.string, filename)))) {
 		Con_Printf("Invalid or too long demo recording path\n");
 		return;
 	}
-	dest = SV_InitRecordFile(name, filename);
+	dest = use_tmp ? SV_InitRecordFile(name, filename, final_name)
+		: SV_InitRecordFile(final_name, filename, NULL);
 	if (dest && !SV_MVD_Record(dest, false))
 		DestClose(dest, true);
 }
@@ -2267,6 +2371,21 @@ easyrecord [demoname]
 ====================
 */
 
+/* Another server sharing the directory may still be recording under the name. */
+static qbool SV_DemoNameTaken(const char *quoted_name)
+{
+	char pattern[MAX_OSPATH * 7];
+	dir_t dir;
+
+	strlcpy(pattern, va("^%s%s", quoted_name, sv_demoRegexp.string), sizeof(pattern));
+	dir = Sys_listdir(SV_DemoDirPath(), pattern, SORT_NO);
+	if (dir.numfiles || !sv_demoTmpDir.string[0])
+		return dir.numfiles > 0;
+
+	dir = Sys_listdir(SV_DemoTmpDirPath(), pattern, SORT_NO);
+	return dir.numfiles > 0;
+}
+
 void SV_MVDEasyRecord_f (void)
 {
 	int		c;
@@ -2275,7 +2394,7 @@ void SV_MVDEasyRecord_f (void)
 	char	name4[MAX_OSPATH*7]; // scream
 
 	int		i;
-	dir_t	dir;
+	qbool	taken;
 	char	*name3;
 
 	c = Cmd_Argc();
@@ -2335,16 +2454,14 @@ void SV_MVDEasyRecord_f (void)
 	// FIXME: very SLOW
 	if (!(name3 = quote(name2)))
 		return;
-	dir = Sys_listdir(SV_DemoDirPath(),
-					  va("^%s%s", name3, sv_demoRegexp.string), SORT_NO);
+	taken = SV_DemoNameTaken(name3);
 	Q_free(name3);
-	for (i = 1; dir.numfiles; )
+	for (i = 1; taken; )
 	{
 		snprintf(name2, sizeof(name2), "%s_%02i", name, i++);
 		if (!(name3 = quote(name2)))
 			return;
-		dir = Sys_listdir(SV_DemoDirPath(),
-						  va("^%s%s", name3, sv_demoRegexp.string), SORT_NO);
+		taken = SV_DemoNameTaken(name3);
 		Q_free(name3);
 	}
 
@@ -2376,6 +2493,7 @@ static void MVD_Init (void)
 	Cvar_Register (&sv_demoClearOld); //bliP: 24/9 clear old demos
 	Cvar_Register (&sv_demoDir);
 	Cvar_Register (&sv_demoDirAlt);
+	Cvar_Register (&sv_demoTmpDir);
 	Cvar_Register (&sv_demoPrefix);
 	Cvar_Register (&sv_demoSuffix);
 	Cvar_Register (&sv_onrecordfinish);
