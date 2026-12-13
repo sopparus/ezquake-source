@@ -242,9 +242,9 @@ static char *SV_AppendRecordArg(char *out, const char *value)
 	return out;
 }
 
-void SV_RunOnRecordFinish(char *relpath, qbool destroyfiles)
+void SV_RunOnRecordFinish(char *relpath)
 {
-	if (sv_onrecordfinish.string[0] && !destroyfiles)
+	if (sv_onrecordfinish.string[0])
 	{
 		extern redirect_t sv_redirected;
 		redirect_t old = sv_redirected;
@@ -700,6 +700,25 @@ static char *SV_MVDTxTNum (int num)
 }
 
 
+// Removing a single active recording must never publish it or stop other outputs.
+static qbool SV_MVDRemoveRecording(const char *name, qbool published_only)
+{
+	mvddest_t **link;
+
+	for (link = &demo.dest; *link; link = &(*link)->nextdest) {
+		mvddest_t *d = *link;
+
+		if (!d->name || (published_only && d->final_path) || strcmp(d->name, name))
+			continue;
+		*link = d->nextdest;
+		DestClose(d, true);
+		if (!demo.dest)
+			SV_MVDStop(MVD_CANCEL, true);
+		return true;
+	}
+	return false;
+}
+
 void SV_MVDRemove_f (void)
 {
 	char name[MAX_DEMO_NAME], *ptr;
@@ -727,10 +746,11 @@ void SV_MVDRemove_f (void)
 		{
 			if (strstr(list->name, ptr))
 			{
-				if (sv.mvdrecording && DestByName(list->name)/*!strcmp(list->name, demo.name)*/)
-					SV_MVDStop_f(); // FIXME: probably we must stop not all demos, but only partial dest
+				if (SV_MVDRemoveRecording(list->name, true)) {
+					i++;
+					continue;
+				}
 
-				// stop recording first;
 				if (!SV_FormatDemoPath(path, sizeof(path), sv_demoDir.string, list->name))
 					continue;
 				if (!Sys_remove(path))
@@ -766,8 +786,8 @@ void SV_MVDRemove_f (void)
 		return;
 	}
 
-	if (sv.mvdrecording && DestByName(name) /*!strcmp(name, demo.name)*/)
-		SV_MVDStop_f(); // FIXME: probably we must stop not all demos, but only partial dest
+	if (SV_MVDRemoveRecording(name, false))
+		return;
 
 	if (!Sys_remove(path))
 	{
@@ -817,8 +837,8 @@ void SV_MVDRemoveNum_f (void)
 
 	if (name != NULL)
 	{
-		if (sv.mvdrecording && DestByName(name)/*!strcmp(name, demo.name)*/)
-			SV_MVDStop_f(); // FIXME: probably we must stop not all demos, but only partial dest
+		if (SV_MVDRemoveRecording(name, true))
+			return;
 
 		if (!SV_FormatDemoPath(path, sizeof(path), sv_demoDir.string, name)) {
 			Con_Printf("Invalid or too long demo path\n");
@@ -884,6 +904,8 @@ void SV_MVDInfoAdd_f (void)
 {
 	char *args, path[MAX_OSPATH];
 	FILE *f;
+	mvddest_t *active;
+	qbool current, success = false;
 
 	if (Cmd_Argc() < 3)
 	{
@@ -891,15 +913,16 @@ void SV_MVDInfoAdd_f (void)
 		return;
 	}
 
-	if (!SV_DemoInfoTxtPath(Cmd_Argv(1), !strcmp(Cmd_Argv(1), "*") || !strcmp(Cmd_Argv(1), "**"),
-		path, sizeof(path))) {
-		return;
+	current = !strcmp(Cmd_Argv(1), "*") || !strcmp(Cmd_Argv(1), "**");
+	active = current ? SV_MVDActiveFile() : NULL;
+	if (!SV_DemoInfoTxtPath(Cmd_Argv(1), current, path, sizeof(path))) {
+		goto done;
 	}
 
 	if ((f = fopen(path, !strcmp(Cmd_Argv(1), "**") ? "a+b" : "a+t")) == NULL)
 	{
 		Con_Printf("failed to open the file\n");
-		return;
+		goto done;
 	}
 
 	if (!strcmp(Cmd_Argv(1), "**"))
@@ -915,15 +938,16 @@ void SV_MVDInfoAdd_f (void)
 		}
 		else
 		{
-			byte buf[1024 * 200] = { 0 }; // 200 kb
+			byte buf[MAX_DEMOINFO_SIZE];
 			size_t sz = fread((void*)buf, 1, sizeof(buf), src); // read from src
 
-			if (sz <= 0) {
-				Con_Printf("failed to read or empty input file\n");
+			if (!sz || fgetc(src) != EOF || ferror(src)) {
+				Con_Printf("failed to read, empty or oversized input file\n");
 			}
 			else {
 				// write to f
-				if (sz != fwrite((void*)buf, 1, sz, f)) {
+				success = fwrite(buf, 1, sz, f) == sz;
+				if (!success) {
 					Con_Printf("failed write to file\n");
 				}
 			}
@@ -939,12 +963,17 @@ void SV_MVDInfoAdd_f (void)
 		while (*args > 32) args++;
 		while (*args && *args <= 32) args++;
 
-		fwrite(args, strlen(args), 1, f);
-		fwrite("\n", 1, 1, f);
+		success = fputs(args, f) >= 0 && fputc('\n', f) != EOF;
 	}
 
-	fflush(f);
-	fclose(f);
+	if (ferror(f))
+		success = false;
+	if (fclose(f) != 0)
+		success = false;
+
+done:
+	if (!success && active)
+		active->info_error = true;
 
 	// force cache rebuild.
 	FS_FlushFSHash();

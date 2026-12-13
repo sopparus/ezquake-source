@@ -611,7 +611,7 @@ typedef enum {DEST_NONE, DEST_FILE, DEST_BUFFEREDFILE, DEST_STREAM} desttype_t;
 typedef struct mvddest_s
 {
 	qbool error; //disables writers, quit ASAP.
-	qbool size_capped; // dropped at sv_demoMaxSize: the demo is cut, not broken
+	qbool info_error; // writing the accompanying .txt failed
 
 	desttype_t desttype;
 
@@ -1198,7 +1198,9 @@ qbool MVDWrite_HiddenBlock(const void* data, int length);
 void SV_MVD_Record_f (void);
 void SV_MVDEasyRecord_f (void);
 
-void SV_MVDStop (int reason, qbool mvdonly);
+typedef enum { MVD_FINISH, MVD_INTERRUPT, MVD_CANCEL, MVD_DISCONNECTED, MVD_ERROR } mvd_stop_t;
+void SV_MVDStop (mvd_stop_t reason, qbool mvdonly);
+mvddest_t *SV_MVDActiveFile(void);
 void SV_MVDStop_f (void);
 qbool SV_MVDWritePackets (int num);
 void SV_MVD_SendInitialGamestate(mvddest_t *dest);
@@ -1250,7 +1252,7 @@ char *SV_MVDNum(int num);
 //
 
 char	*SV_PrintTeams (void);
-void	SV_RunOnRecordFinish(char *relpath, qbool destroyfiles);
+void	SV_RunOnRecordFinish(char *relpath);
 qbool	SV_DirSizeCheck (void);
 char	*SV_CleanName (unsigned char *name);
 int     Dem_CountPlayers (void);

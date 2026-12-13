@@ -24,6 +24,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include <errno.h>
 #include <limits.h>
 #include <stddef.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 // minimal cache which can be used for demos, must be few times greater than DEMO_FLUSH_CACHE_IF_LESS_THAN_THIS
 #define DEMO_CACHE_MIN_SIZE 0x1000000
@@ -228,16 +231,38 @@ static char *SV_RecordTxtPath(const char *mvd_path)
 	return va("%.*s.txt", (int)strlen(mvd_path) - 4, mvd_path);
 }
 
-static void SV_WriteRecordTxt(const char *record_path)
+static qbool SV_WriteRecordTxt(const char *record_path)
 {
 	FILE *file = fopen(SV_RecordTxtPath(record_path), sv_demotxt.value == 2 ? "a+t" : "w+t");
+	qbool success;
 
-	if (file) {
-		if (sv_demotxt.value != 2) {
-			fputs(SV_PrintTeams(), file);
-		}
-		fclose(file);
-	}
+	if (!file)
+		return false;
+
+	success = sv_demotxt.value == 2 || fputs(SV_PrintTeams(), file) >= 0;
+	return fclose(file) == 0 && success;
+}
+
+static qbool SV_CloseRecordFile(mvddest_t *d)
+{
+	qbool failed = ferror(d->file) != 0;
+
+	if (fclose(d->file) != 0)
+		failed = true;
+	d->file = NULL;
+	if (failed)
+		Con_Printf("Couldn't close %s cleanly\n", d->record_path);
+	return !failed;
+}
+
+// QTV can keep the recorder alive after the last file has been dropped.
+static void SV_UpdateServerDemo(void)
+{
+	const char *name = SV_MVDDemoName();
+	char advertised_name[MAX_INFO_KEY];
+
+	strlcpy(advertised_name, name ? name : "", sizeof(advertised_name));
+	Cvar_SetROM(&serverdemo, advertised_name);
 }
 
 qbool DestClose (mvddest_t *d, qbool destroyfiles)
@@ -247,7 +272,7 @@ qbool DestClose (mvddest_t *d, qbool destroyfiles)
 	if (d->cache)
 		Q_free(d->cache);
 	if (d->file)
-		fclose(d->file);
+		SV_CloseRecordFile(d);
 	if (d->desttype == DEST_STREAM)
 		closesocket(d->socket);
 	if (d->qtvuserlist)
@@ -270,6 +295,8 @@ qbool DestClose (mvddest_t *d, qbool destroyfiles)
 		FS_FlushFSHash();
 	}
 
+	if (d->record_path)
+		SV_UpdateServerDemo();
 	Q_free(d->record_path);
 	Q_free(d->record_relpath);
 	Q_free(d->final_path);
@@ -283,54 +310,46 @@ static qbool SV_RenameRecordFile(char *from, char *to)
 	if (rename(from, to) == 0)
 		return true;
 #ifdef _WIN32
-	// rename() does not replace an existing file on Windows; recording over a
-	// name has always replaced the old demo.
-	if (errno == EEXIST || errno == EACCES) {
-		Sys_remove(to);
-		return rename(from, to) == 0;
-	}
+	// Replace an existing recording without first deleting the destination.
+	if (errno == EEXIST || errno == EACCES)
+		return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) != 0;
 #endif
 	return false;
 }
 
-/* Publish a finished recording: the .txt first, so it is there when the .mvd appears. */
-static qbool SV_FinishRecordFile(char *record_path, char *final_path)
+/* The .mvd rename is the point at which directory readers can see the demo. */
+static qbool SV_FinishRecordFile(mvddest_t *d)
 {
 	char from[MAX_OSPATH * 7], to[MAX_OSPATH * 7];
+	qbool moved_txt;
 
-	strlcpy(from, SV_RecordTxtPath(record_path), sizeof(from));
-	strlcpy(to, SV_RecordTxtPath(final_path), sizeof(to));
-	if (!SV_RenameRecordFile(from, to) && errno != ENOENT) {
-		Con_Printf("Couldn't move %s to %s: %s\n", from, to, strerror(errno));
+	if (!SV_CloseRecordFile(d) || d->error)
+		return false;
+
+	if (d->info_error || ((int)sv_demotxt.value && !SV_WriteRecordTxt(d->record_path))) {
+		Con_Printf("Couldn't write demo info for %s\n", d->record_path);
+		return false;
 	}
+	if (!d->final_path)
+		return true;
 
-	if (!SV_RenameRecordFile(record_path, final_path)) {
-		Con_Printf("Couldn't move %s to %s: %s\n", record_path, final_path, strerror(errno));
+	strlcpy(from, SV_RecordTxtPath(d->record_path), sizeof(from));
+	strlcpy(to, SV_RecordTxtPath(d->final_path), sizeof(to));
+	moved_txt = SV_RenameRecordFile(from, to);
+	if (!moved_txt && ((int)sv_demotxt.value || errno != ENOENT)) {
+		Con_Printf("Couldn't move %s to %s: %s\n", from, to, strerror(errno));
 		return false;
 	}
 
+	if (!SV_RenameRecordFile(d->record_path, d->final_path)) {
+		Con_Printf("Couldn't move %s to %s: %s\n", d->record_path, d->final_path, strerror(errno));
+		if (moved_txt && !SV_RenameRecordFile(to, from))
+			Con_Printf("Couldn't restore %s: %s\n", from, strerror(errno));
+		return false;
+	}
+	if (!moved_txt)
+		Sys_remove(to);
 	return true;
-}
-
-/* Close a destination dropped by DestFlush. A demo cut at sv_demoMaxSize is
- * published as before; one that failed to write stays in sv_demoTmpDir. */
-static void DestCloseDropped(mvddest_t *d)
-{
-	char *record_path = NULL, *final_path = NULL;
-
-	if (d->size_capped && d->final_path) {
-		record_path = Q_strdup(d->record_path);
-		final_path = Q_strdup(d->final_path);
-	}
-
-	DestClose(d, false);
-
-	if (final_path) {
-		SV_FinishRecordFile(record_path, final_path);
-		Q_free(record_path);
-		Q_free(final_path);
-		FS_FlushFSHash();
-	}
 }
 
 //
@@ -347,14 +366,16 @@ void DestFlush (qbool complete)
 
 	while (demo.dest->error)
 	{
+		mvd_stop_t reason = demo.dest->desttype == DEST_STREAM ? MVD_DISCONNECTED : MVD_INTERRUPT;
+
 		d = demo.dest;
 		demo.dest = d->nextdest;
 
-		DestCloseDropped(d);
+		DestClose(d, false);
 
 		if (!demo.dest)
 		{
-			SV_MVDStop(3, false);
+			SV_MVDStop(reason, false);
 			return;
 		}
 	}
@@ -371,19 +392,21 @@ void DestFlush (qbool complete)
 		switch(d->desttype)
 		{
 		case DEST_FILE:
-			fflush (d->file);
+			if (fflush(d->file) != 0 || ferror(d->file)) {
+				Sys_Printf("DestFlush: fflush() error\n");
+				d->error = true;
+			}
 			break;
 
 		case DEST_BUFFEREDFILE:
 			if (d->cacheused + DEMO_FLUSH_CACHE_IF_LESS_THAN_THIS > d->maxcachesize || complete || total_size_check)
 			{
 				len = (int)fwrite(d->cache, 1, d->cacheused, d->file);
-				if (len != d->cacheused)
+				if (len != d->cacheused || fflush(d->file) != 0 || ferror(d->file))
 				{
-					Sys_Printf("DestFlush: fwrite() error\n");
+					Sys_Printf("DestFlush: error flushing demo cache\n");
 					d->error = true;
 				}
-				fflush(d->file);
 
 				d->cacheused = 0;
 			}
@@ -454,7 +477,6 @@ void DestFlush (qbool complete)
 		{
 			Sys_Printf("DestFlush: sv_demoMaxSize = %dKiB trigger for dest\n", (int)sv_demoMaxSize.value);
 			d->error = true;
-			d->size_capped = true;
 		}
 
 		while (d->nextdest && d->nextdest->error)
@@ -462,69 +484,44 @@ void DestFlush (qbool complete)
 			t = d->nextdest;
 			d->nextdest = t->nextdest;
 
-			DestCloseDropped(t);
+			DestClose(t, false);
 		}
 	}
 }
 
-// With mvdonly, keep QTV streams open. Return the number closed, or -1 if a demo could not be removed.
-static int DestCloseAllFlush (qbool destroyfiles, qbool mvdonly)
+static void SV_AddLastDemo(const char *name);
+
+// Count only successful finishes or removals. A final flush can itself fail or hit the size limit.
+static int DestCloseAllFlush(mvd_stop_t reason, qbool mvdonly)
 {
-	int numclosed = 0;
-	qbool remove_failed = false;
-	mvddest_t *d, **prev, *next;
+	int count = 0;
+	mvddest_t **link = &demo.dest;
 
-	DestFlush(true); //make sure it's all written.
+	DestFlush(true);
+	while (*link) {
+		mvddest_t *d = *link;
 
-	prev = &demo.dest;
-	d = demo.dest;
-	while (d)
-	{
-		next = d->nextdest;
-
-		if (!mvdonly || d->desttype != DEST_STREAM)
-		{
-			// DestClose frees the recording paths before the finish script runs.
-			char *relpath = d->record_relpath ? Q_strdup(d->record_relpath) : NULL;
-			char *record_path = NULL, *final_path = NULL;
-
-			if (!destroyfiles && d->final_path) {
-				record_path = Q_strdup(d->record_path);
-				final_path = Q_strdup(d->final_path);
-			}
-
-			if (!destroyfiles && d->record_path && (int)sv_demotxt.value) {
-				SV_WriteRecordTxt(d->record_path);
-			}
-
-			*prev = d->nextdest;
-			if (!DestClose(d, destroyfiles)) {
-				remove_failed = true;
-			}
-			numclosed++;
-
-			if (final_path) {
-				if (!SV_FinishRecordFile(record_path, final_path)) {
-					// The demo stays in sv_demoTmpDir; don't run the script on a missing file.
-					Q_free(relpath);
-				}
-				Q_free(record_path);
-				Q_free(final_path);
-				FS_FlushFSHash();
-			}
-
-			if (relpath) {
-				SV_RunOnRecordFinish(relpath, destroyfiles);
-				Q_free(relpath);
-			}
+		if (mvdonly && d->desttype == DEST_STREAM) {
+			link = &d->nextdest;
+			continue;
 		}
-		else
-			prev = &d->nextdest;
 
-		d = next;
+		*link = d->nextdest;
+		if (reason == MVD_CANCEL) {
+			if (DestClose(d, true))
+				count++;
+			continue;
+		}
+
+		if (reason == MVD_FINISH && d->file && SV_FinishRecordFile(d)) {
+			if (!count)
+				SV_AddLastDemo(d->name);
+			SV_RunOnRecordFinish(d->record_relpath);
+			count++;
+		}
+		DestClose(d, false);
 	}
-
-	return remove_failed ? -1 : numclosed;
+	return count;
 }
 
 /* Apply live queue limits without disturbing other destinations or queued bytes. */
@@ -776,7 +773,7 @@ qbool MVDWrite_Begin (byte type, int to, int size)
 		Con_DPrintf("MVDWrite_Begin: error\n");
 
 		if (sv.mvdrecording)
-			SV_MVDStop(4, false); // stop all mvd recording
+			SV_MVDStop(MVD_ERROR, false); // stop all mvd recording
 
 		return false;
 	}
@@ -1103,7 +1100,7 @@ qbool SV_MVDWritePackets (int num)
 		Con_DPrintf("SV_MVDWritePackets: error\n");
 
 		if (sv.mvdrecording)
-			SV_MVDStop(4, false); // stop all mvd recording
+			SV_MVDStop(MVD_ERROR, false); // stop all mvd recording
 
 		return false;
 	}
@@ -1200,13 +1197,12 @@ SV_InitRecord
 */
 static mvddest_t *SV_InitRecordFile (char *name, const char *filename, const char *final_name)
 {
-	char advertised_name[MAX_INFO_KEY];
 	mvddest_t *dst;
 	FILE *file;
 
 	Con_DPrintf("SV_InitRecordFile: Demo name: \"%s\"\n", name);
 	FS_CreatePath(name);
-	file = fopen (name, "wb");
+	file = final_name ? Sys_FOpenExclusive(name) : fopen(name, "wb");
 	if (!file)
 	{
 		Con_Printf ("ERROR: couldn't open \"%s\"\n", name);
@@ -1237,20 +1233,13 @@ static mvddest_t *SV_InitRecordFile (char *name, const char *filename, const cha
 	if ( !sv_silentrecord.value )
 		SV_BroadcastPrintf (PRINT_CHAT, "Server starts recording (%s):\n%s\n",
 		                    (dst->desttype == DEST_BUFFEREDFILE) ? "memory" : "disk", dst->name);
-	strlcpy(advertised_name, dst->name, sizeof(advertised_name));
-	Cvar_SetROM(&serverdemo, advertised_name);
 
-	if (dst->final_path) {
-		// A crashed recording may have left a .txt here; don't append to it.
-		Sys_remove(SV_RecordTxtPath(dst->record_path));
-		if (!(int)sv_demotxt.value)
-			Sys_remove(SV_RecordTxtPath(dst->final_path));
+	if (dst->final_path || !(int)sv_demotxt.value) {
+		if (Sys_remove(SV_RecordTxtPath(dst->record_path)) != 0 && errno != ENOENT)
+			dst->info_error = true;
 	}
-
-	if ((int)sv_demotxt.value)
-		SV_WriteRecordTxt(dst->record_path);
-	else
-		Sys_remove(SV_RecordTxtPath(dst->record_path));
+	if ((int)sv_demotxt.value && !SV_WriteRecordTxt(dst->record_path))
+		dst->info_error = true;
 
 	// force cache rebuild.
 	FS_FlushFSHash();
@@ -1258,30 +1247,12 @@ static mvddest_t *SV_InitRecordFile (char *name, const char *filename, const cha
 	return dst;
 }
 
-static void SV_AddLastDemo(void)
+static void SV_AddLastDemo(const char *name)
 {
-	char *name = NULL;
-	mvddest_t *d;
-
-	for (d = demo.dest; d; d = d->nextdest)
-	{
-		if (d->name)
-		{
-			name = d->name;
-			break; // we found file dest with non empty name, use it as last demo name
-		}
-	}
-
-	if (name && name[0])
-	{
-		size_t name_len = strlen(name) + 1;
-
-		demo.lastdemospos = (demo.lastdemospos + 1) & 0xF;
-		Q_free(demo.lastdemosname[demo.lastdemospos]);
-		demo.lastdemosname[demo.lastdemospos] = (char *) Q_malloc(name_len);
-		strlcpy(demo.lastdemosname[demo.lastdemospos], name, name_len);
-		Con_DPrintf("SV_MVDStop: Demo name for 'cmd dl .': \"%s\"\n", demo.lastdemosname[demo.lastdemospos]);
-	}
+	demo.lastdemospos = (demo.lastdemospos + 1) & 0xF;
+	Q_free(demo.lastdemosname[demo.lastdemospos]);
+	demo.lastdemosname[demo.lastdemospos] = Q_strdup(name);
+	Con_DPrintf("SV_MVDStop: Demo name for 'cmd dl .': \"%s\"\n", name);
 }
 
 /*
@@ -1318,7 +1289,7 @@ SV_MVDStop
 stop recording a demo
 ====================
 */
-void SV_MVDStop (int reason, qbool mvdonly)
+void SV_MVDStop (mvd_stop_t reason, qbool mvdonly)
 {
 	static qbool instop = false;
 
@@ -1338,77 +1309,42 @@ void SV_MVDStop (int reason, qbool mvdonly)
 
 	instop = true; // SET TO TRUE, DON'T FORGET SET TO FALSE ON RETURN
 
-	if (reason == 2 || reason == 3 || reason == 4)
-	{
-		if (reason == 4)
-			mvdonly = false; // if serious error, then close all dests including qtv streams
-
-		// stop and remove
-		numclosed = DestCloseAllFlush(true, mvdonly);
-
-		if (!demo.dest) {
-			sv.mvdrecording = false;
-			SV_MVD_ClearRD();
+	if (reason == MVD_FINISH) {
+		// During stop the recursion guard suppresses nested stop requests.
+		// Check both writes here before allowing any file to be published.
+		if (!MVDWrite_BeginEx(dem_all, 0, 2 + strlen("EndOfDemo"))) {
+			reason = MVD_ERROR;
 		}
-
-		if (reason == 4)
-			SV_BroadcastPrintf (PRINT_CHAT, "Error in MVD/QTV recording, recording stopped\n");
-		else if (reason == 3)
-			SV_BroadcastPrintf (PRINT_CHAT, "QTV disconnected\n");
-		else
-		{
-			if ( !sv_silentrecord.value )
-				SV_BroadcastPrintf (PRINT_CHAT, "Server recording canceled%s\n", numclosed > 0 ? ", demo removed" : "");
+		else {
+			MVD_MSG_WriteByte(svc_disconnect);
+			MVD_MSG_WriteString("EndOfDemo");
+			if (!SV_MVDWritePacketsEx(demo.parsecount - demo.lastwritten + 1))
+				reason = MVD_ERROR;
 		}
-
-		Cvar_SetROM(&serverdemo, "");
-
-		instop = false; // SET TO FALSE
-
-		goto out;
 	}
-	
-	// write a disconnect message to the demo file
-	// FIXME: qqshka: add clearup to be sure message will fit!!!
+	if (reason == MVD_ERROR)
+		mvdonly = false;
 
-	if (MVDWrite_Begin(dem_all, 0, 2+strlen("EndOfDemo")))
-	{
-		MVD_MSG_WriteByte (svc_disconnect);
-		MVD_MSG_WriteString ("EndOfDemo");
-	}
-
-	// finish up
-	SV_MVDWritePackets(demo.parsecount - demo.lastwritten + 1);
-
-	// last recorded demo's names for command "cmd dl . .." (maximum 15 dots)
-	SV_AddLastDemo();
-
-	numclosed = DestCloseAllFlush(false, mvdonly);
-
+	numclosed = DestCloseAllFlush(reason, mvdonly);
 	if (!demo.dest) {
 		sv.mvdrecording = false;
 		SV_MVD_ClearRD();
 	}
 
-	if (numclosed)
-	{
-		if (!reason)
-		{
-			if ( !sv_silentrecord.value )
-				SV_BroadcastPrintf (PRINT_CHAT, "Server recording completed\n");
-		}
-		else
-			SV_BroadcastPrintf (PRINT_CHAT, "Server recording stopped\nMax demo size exceeded\n");
-	}
+	if (reason == MVD_ERROR)
+		SV_BroadcastPrintf(PRINT_CHAT, "Error in MVD/QTV recording, recording stopped\n");
+	else if (reason == MVD_DISCONNECTED)
+		SV_BroadcastPrintf(PRINT_CHAT, "QTV disconnected\n");
+	else if (reason == MVD_CANCEL && !sv_silentrecord.value)
+		SV_BroadcastPrintf(PRINT_CHAT, "Server recording canceled%s\n", numclosed > 0 ? ", demo removed" : "");
+	else if (reason == MVD_FINISH && numclosed && !sv_silentrecord.value)
+		SV_BroadcastPrintf(PRINT_CHAT, "Server recording completed\n");
 
-	Cvar_SetROM(&serverdemo, "");
-
-	instop = false; // SET TO FALSE
+	instop = false;
 
 out:
 	// Free the recorder's CSQC delta state only when the recorder is really
-	// gone. A mvdonly stop (reason 0/2 via SV_MVDStop_f / SV_MVD_Cancel_f, and
-	// KTX's localcmd("stop")) keeps DEST_STREAM (QTV) destinations alive, so
+	// gone. A file-only stop keeps DEST_STREAM (QTV) destinations alive, so
 	// sv.mvdrecording stays true and the stream still needs csqcactive +
 	// pendingcsqcbits to keep emitting CSQC entities. Clearing them here left
 	// a live QTV stream without CSQC (entities fell back to packetentities and
@@ -1421,7 +1357,7 @@ out:
 		SV_MVD_FreeRecorderCSQC();
 	}
 #ifdef SV_HAS_BROADCAST
-	if (reason != 3)
+	if (reason != MVD_DISCONNECTED)
 		SV_BroadcastPrintCache();
 #endif
 }
@@ -1433,7 +1369,7 @@ SV_MVDStop_f
 */
 void SV_MVDStop_f (void)
 {
-	SV_MVDStop(0, true);
+	SV_MVDStop(MVD_FINISH, true);
 }
 
 /*
@@ -1445,7 +1381,7 @@ Stops recording, and removes the demo
 */
 void SV_MVD_Cancel_f (void)
 {
-	SV_MVDStop(2, true);
+	SV_MVDStop(MVD_CANCEL, true);
 }
 
 /*
@@ -1567,7 +1503,7 @@ qbool SV_MVD_Record (mvddest_t *dest, qbool mapchange)
 		/* Bring old outputs to the new destination's snapshot base first. */
 		SV_MVD_FlushCurrentFrame();
 		if (!SV_MVD_WriteRDEntities(false)) {
-			SV_MVDStop(4, false);
+			SV_MVDStop(MVD_ERROR, false);
 			return false;
 		}
 		DestFlush(true);
@@ -1593,7 +1529,7 @@ qbool SV_MVD_Record (mvddest_t *dest, qbool mapchange)
 		// The recorder (demo.recorder, holding the CSQC delta bitset) lives
 		// before mem_set_point, so the partial memset below would overwrite
 		// demo.recorder.pendingcsqcbits without freeing it. The ordinary map
-		// path frees it earlier via SV_MVDStop_f, but the savegame `load` path
+		// path frees it earlier via SV_MVDStop, but the savegame `load` path
 		// calls SV_SpawnServer directly (sv_save.c) without it, so free here to
 		// avoid a leak per load (see sv_save.c).
 		SV_MVD_FreeRecorderCSQC();
@@ -1635,6 +1571,8 @@ qbool SV_MVD_Record (mvddest_t *dest, qbool mapchange)
 		//
 		dest->nextdest = demo.dest;
 		demo.dest = dest;
+		if (dest->record_path)
+			SV_UpdateServerDemo();
 
 		SV_MVD_SendInitialGamestate(dest);
 	}
@@ -2609,9 +2547,9 @@ void SV_MVDInit(void)
 	SV_QTV_Init();
 }
 
-static const mvddest_t *SV_MVDActiveFile(void)
+mvddest_t *SV_MVDActiveFile(void)
 {
-	const mvddest_t *d;
+	mvddest_t *d;
 
 	for (d = demo.dest; d; d = d->nextdest) {
 		if (d->record_path) {

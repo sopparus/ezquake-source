@@ -433,7 +433,7 @@ void SV_Map (qbool now)
 		}
 
 		if (sv.mvdrecording)
-			SV_MVDStop_f();
+			SV_MVDStop(MVD_INTERRUPT, true);
 
 #ifndef SERVERONLY
 		CL_BeginLocalConnection ();
