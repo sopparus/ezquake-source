@@ -338,7 +338,7 @@ void SV_Shutdown (char *finalmsg)
 			}
 		}
 		if (sv.mvdrecording)
-			SV_MVDStop_f();
+			SV_MVDStop(MVD_INTERRUPT, true);
 
 #ifndef SERVERONLY
 		NET_CloseServer ();
