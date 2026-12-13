@@ -20053,6 +20053,13 @@
       "group-id": "43",
       "type": "string"
     },
+    "sv_demoTmpDir": {
+      "default": ".recording",
+      "desc": "Directory below sv_demoDir that demos are recorded into. A demo is moved into sv_demoDir, with its .txt, once the recording completes.",
+      "group-id": "43",
+      "remarks": "Nothing that lists sv_demoDir (QTV, demo lists, downloads) sees a demo that is still being written or that a crashed server left behind; the partial file stays in this directory. Only a stop that finishes the demo cleanly publishes it. A recording cut by a map change, shutdown, write error or sv_demoMaxSize stays here, and cancel deletes it. Files left directly in it count towards sv_demoMaxDirSize, as only files directly in sv_demoDir do. sv_demoClearOld removes those older than a day; a newer one may still be written by another server sharing the directory, which needs the same sv_demoTmpDir. rmdemo removes a leftover by its path, e.g. rmdemo .recording/name.mvd. Empty records in sv_demoDir directly, as before. Defaults to empty in the client, whose local server ends its demo with the level.",
+      "type": "string"
+    },
     "sv_demoUseCache": {
       "group-id": "43",
       "type": ""
