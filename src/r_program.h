@@ -144,6 +144,7 @@ typedef enum {
 	r_program_uniform_sprites_materialtex,
 	r_program_uniform_postprocess_base,
 	r_program_uniform_postprocess_overlay,
+	r_program_uniform_postprocess_gamma_contrast,
 	r_program_uniform_fxworldgeometry_normaltex,
 	r_program_uniform_hudimage_tex,
 	r_program_uniform_aliasmodel_instanceOffset,

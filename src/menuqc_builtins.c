@@ -47,6 +47,7 @@ static const csqcvm_builtinname_t menuqc_names[] = {
 	{ "removeinstant", MENUQC_BUILTIN_REMOVEINSTANT },
 	{ "findentityfield", MENUQC_BUILTIN_FINDENTITYFIELD },
 	{ "entityfieldref", MENUQC_BUILTIN_ENTITYFIELDREF },
+	{ "drawneutralgamma", MENUQC_BUILTIN_DRAWNEUTRALGAMMA },
 	{ NULL, 0 }
 };
 
@@ -614,6 +615,7 @@ void MenuQC_RegisterBuiltins(pr1vm_t *vm)
 	PR1VM_RegisterBuiltin(vm, 602, (builtin_t)MenuQC_Getkeydest); // #602 float() getkeydest
 	PR1VM_RegisterBuiltin(vm, MENUQC_BUILTIN_CLIPBOARD_SET, (builtin_t)MenuQC_Clipboard_Set); // #0 void(float cliptype, string text) clipboard_set
 	PR1VM_RegisterBuiltin(vm, MENUQC_BUILTIN_CLIPBOARD_GET, (builtin_t)MenuQC_Clipboard_Get); // #0 void(float cliptype) clipboard_get
+	PR1VM_RegisterBuiltin(vm, MENUQC_BUILTIN_DRAWNEUTRALGAMMA, (builtin_t)MenuQC_DrawNeutralGamma); // #0 void() drawneutralgamma
 	MenuQC_RegisterFileBuiltins(vm);
 	MenuQC_RegisterServerListBuiltins(vm);
 	MenuQC_RegisterWebBuiltins(vm);

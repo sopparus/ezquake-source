@@ -57,6 +57,7 @@ void GL_FramebufferScreenDrawStart(void);
 qbool GL_Framebuffer2DSwitch(void);
 qbool GL_Framebuffer2DDepthReady(void);
 void GL_FramebufferPostProcessScreen(void);
+void GL_FramebufferGamma(float *gamma, float *contrast);
 qbool GL_FramebufferEnabled2D(void);
 qbool GL_FramebufferEnabled3D(void);
 

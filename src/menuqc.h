@@ -26,6 +26,9 @@ void MenuQC_RendererRestarted(const char *description); // Menu_RendererRestarte
 qbool MenuQC_Running(void); // inside a call of the module
 // True while the module runs anything but m_draw: its 2D draws do nothing then.
 qbool MenuQC_DrawBlocked(void);
+// A full-screen menu can request neutral gamma and contrast for this redraw only.
+void MenuQC_DrawNeutralGamma(void);
+qbool MenuQC_NeutralGamma(void);
 
 // The module has the keys: it took the menu and no console or built-in page is over it.
 qbool MenuQC_HasKeys(void);

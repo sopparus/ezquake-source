@@ -395,6 +395,8 @@ static r_program_uniform_t program_uniforms[] = {
 	{ r_program_post_process, "base", 1, false },
 	// r_program_uniform_postprocess_overlay
 	{ r_program_post_process, "overlay", 1, false },
+	// r_program_uniform_postprocess_gamma_contrast
+	{ r_program_post_process, "gammaContrast", 1, false },
 	// r_program_uniform_fxworldgeometry_normaltex
 	{ r_program_fx_world_geometry, "normal_texture", 1, false },
 	// r_program_uniform_hudimage_tex

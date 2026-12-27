@@ -37,6 +37,7 @@ typedef struct menuqc_s {
 	qbool failed; // a runtime error ended the current call
 	qbool executing;
 	qbool drawing; // m_draw is running
+	int neutral_gamma_frame;
 
 	// Function numbers, 0 when the module has none.
 	int func_init;
@@ -651,6 +652,20 @@ qbool MenuQC_Running(void)
 qbool MenuQC_DrawBlocked(void)
 {
 	return PR1VM_Active() == &s_menu.vm && !s_menu.drawing;
+}
+
+// void() drawneutralgamma = #0:drawneutralgamma
+// Gamma is applied to the composited frame, including anything visible behind the menu.
+void MenuQC_DrawNeutralGamma(void)
+{
+	if (s_menu.drawing && MenuQC_HasKeys()) {
+		s_menu.neutral_gamma_frame = host_screenupdatecount;
+	}
+}
+
+qbool MenuQC_NeutralGamma(void)
+{
+	return s_menu.neutral_gamma_frame == host_screenupdatecount && MenuQC_HasKeys() && !flashed;
 }
 
 static void MenuQC_CallToggle(float mode)

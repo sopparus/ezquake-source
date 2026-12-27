@@ -24,15 +24,11 @@ EZ_SSBO_LAYOUT(std140, EZQ_GL_BINDINGPOINT_FRAMECONSTANTS) uniform GlobalState {
 	vec4 v_blend;
 
 	float time;
-	float gamma;
-	float contrast;
 	int r_alphatestfont;
 
 	// sky
 	float skySpeedscale;
 	float skySpeedscale2;
-	float r_farclip_unused;              // Replace
-	float padding;
 
 	// animated skybox
 	vec4  skyWind;

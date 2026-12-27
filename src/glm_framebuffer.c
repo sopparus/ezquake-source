@@ -148,7 +148,13 @@ void GLM_RenderFramebuffers(void)
 	qbool flip3d = GL_FramebufferEnabled3D();
 
 	if (GLM_CompilePostProcessProgram()) {
+		float gamma_contrast[2];
+
 		R_ProgramUse(r_program_post_process);
+		if (vid_software_palette.integer) {
+			GL_FramebufferGamma(&gamma_contrast[0], &gamma_contrast[1]);
+			R_ProgramUniform2fv(r_program_uniform_postprocess_gamma_contrast, gamma_contrast);
+		}
 		R_ApplyRenderingState(r_state_default_2d);
 
 		if (flip2d && flip3d) {

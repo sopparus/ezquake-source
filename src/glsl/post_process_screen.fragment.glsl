@@ -3,6 +3,10 @@
 in vec2 TextureCoord;
 out vec4 frag_colour;
 
+#ifdef EZ_POSTPROCESS_PALETTE
+uniform vec2 gammaContrast;
+#endif
+
 EZ_LAYOUT_BINDING(0) uniform sampler2D base;
 #ifdef EZ_POSTPROCESS_OVERLAY
 EZ_LAYOUT_BINDING(1) uniform sampler2D overlay;
@@ -71,10 +75,10 @@ void main()
 
 #ifdef EZ_POSTPROCESS_PALETTE
 	// apply contrast
-	result = vec4(result.rgb * contrast, 1);
+	result = vec4(result.rgb * gammaContrast.y, 1);
 
 	// apply gamma
-	result = vec4(pow(result.rgb, vec3(gamma)), 1);
+	result = vec4(pow(result.rgb, vec3(gammaContrast.x)), 1);
 #endif
 
 	frag_colour = result;

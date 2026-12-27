@@ -30,6 +30,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "gl_texture_internal.h"
 #include "r_renderer.h"
 #include "rulesets.h"
+#include "menuqc.h"
 
 extern cvar_t vid_framebuffer;
 extern cvar_t vid_framebuffer_depthformat;
@@ -953,6 +954,22 @@ qbool GL_Framebuffer2DDepthReady(void)
 	return GL_FramebufferHasDepth(&framebuffer_data[VID_MultisampledAlternateId(framebuffer_hud)]);
 }
 
+// Resolve these after m_draw. The modern renderer uploads its view constants earlier.
+void GL_FramebufferGamma(float *gamma, float *contrast)
+{
+	qbool neutral = MenuQC_NeutralGamma();
+
+	*gamma = neutral ? 1 : bound(0.3, v_gamma.value, 3);
+	*contrast = neutral ? 1 : bound(1, v_contrast.value, 3);
+	if (R_OldGammaBehaviour()) {
+		extern float vid_gamma;
+
+		// The palette and textures already have vid_gamma baked in
+		*gamma /= vid_gamma;
+		*contrast = pow(*contrast, vid_gamma);
+	}
+}
+
 void GL_FramebufferPostProcessScreen(void)
 {
 	qbool framebuffer_active = GL_FramebufferEnabled3D() || GL_FramebufferEnabled2D();
@@ -963,7 +980,7 @@ void GL_FramebufferPostProcessScreen(void)
 		VID_FramebufferFlip();
 	}
 
-	if (!vid_software_palette.integer) {
+	if (!vid_software_palette.integer && !MenuQC_NeutralGamma()) {
 		renderer.BrightenScreen();
 	}
 }
