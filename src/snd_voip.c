@@ -31,6 +31,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include <speex/speex.h>
 #include <speex/speex_preprocess.h>
 #include <opus.h>
+#include "snd_voip_jitter.h"
 
 // Codec ids as FTE numbers them, in bits 4-6 of the generation byte
 #define VOIP_SPEEX_OLD 0
@@ -39,9 +40,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #define VOIP_OPUS_RATE 48000
 #define VOIP_OPUS_FRAME 960 // 20 ms, what we send
-#define VOIP_OPUS_MAX_FRAME 5760 // 120 ms, the longest an Opus packet decodes to
 #define VOIP_OPUS_SEQ_STEP (VOIP_OPUS_RATE / 400) // FTE counts the sequence in 2.5 ms steps
-#define VOIP_OPUS_MAX_CONCEAL 24 // lost steps (60 ms) covered by concealment
 #define VOIP_OPUS_MIN_BITRATE 6000
 #define VOIP_OPUS_MAX_BITRATE 64000
 #define VOIP_OPUS_MAX_PACKET (VOIP_OPUS_MAX_BITRATE / 400) // bytes in a 20 ms frame at the highest bitrate
@@ -105,6 +104,7 @@ static struct
 		OpusEncoder *encoder;
 		int bitrate;	/*bitrate the encoder was last set to*/
 		OpusDecoder *decoder[MAX_CLIENTS];	/*created when that player first sends opus*/
+		voip_jitter_t *jitter[MAX_CLIENTS];	/*created with it*/
 	} opus;
 
 	unsigned char decseq[MAX_CLIENTS];	/*sender's sequence, to detect+cover minor packetloss*/
@@ -192,6 +192,7 @@ static void S_Voip_ShutdownOpus (void)
 	for (i = 0; i < MAX_CLIENTS; i++) {
 		if (voice.opus.decoder[i])
 			opus_decoder_destroy (voice.opus.decoder[i]);
+		Q_free (voice.opus.jitter[i]);
 	}
 }
 
@@ -409,57 +410,51 @@ static void S_Voip_DecodeSpeex(unsigned int sender, unsigned char gen, unsigned 
 	}
 }
 
-// One Opus packet, as FTE sends them: seq counts 2.5 ms steps, a gap is covered by concealment
-static void S_Voip_DecodeOpus(unsigned int sender, unsigned char gen, unsigned char seq,
-	const unsigned char *data, int bytes, float amp)
+// One Opus packet, as FTE sends them: seq counts 2.5 ms steps. It waits in the sender's jitter buffer for S_Voip_Update
+static void S_Voip_QueueOpus(unsigned int sender, unsigned char gen, unsigned char seq,
+	const unsigned char *data, int bytes)
 {
-	short pcm[VOIP_OPUS_MAX_FRAME];
-	unsigned char missing;
-	int samples;
-
-	if (bytes <= 0) {
-		return;
-	}
 	if (!voice.opus.decoder[sender] && !(voice.opus.decoder[sender] = opus_decoder_create(VOIP_OPUS_RATE, 1, NULL))) {
 		return;
 	}
+	if (!voice.opus.jitter[sender]) {
+		voice.opus.jitter[sender] = Q_calloc(1, sizeof(*voice.opus.jitter[sender]));
+	}
 
-	if (voice.decgen[sender] != gen || voice.deccodec[sender] != VOIP_OPUS) {
-		opus_decoder_ctl(voice.opus.decoder[sender], OPUS_RESET_STATE);
-		voice.decgen[sender] = gen;
+	if (voice.deccodec[sender] != VOIP_OPUS) {
 		voice.deccodec[sender] = VOIP_OPUS;
-		voice.decseq[sender] = seq;
+		VoipJitter_Break(voice.opus.jitter[sender]);
 	}
+	VoipJitter_Put(voice.opus.jitter[sender], gen, seq, data, bytes, cls.realtime);
+}
 
-	missing = seq - voice.decseq[sender];
-	if (missing > 256 - VOIP_OPUS_MAX_CONCEAL) { // just behind what was played: late
-		return;
-	}
-	if (missing > 0 && missing <= VOIP_OPUS_MAX_CONCEAL) {
-		samples = opus_decode(voice.opus.decoder[sender], NULL, 0, pcm, missing * VOIP_OPUS_SEQ_STEP, 0);
-		if (samples > 0) {
-			S_Voip_Amplify(pcm, samples, amp);
-			S_RawAudio(sender, (byte *)pcm, VOIP_OPUS_RATE, samples, 1, 2);
+// Called every frame: keeps the mixer supplied with what is due from the jitter buffers
+void S_Voip_Update(void)
+{
+	short pcm[VOIP_JITTER_MAX_SAMPLES];
+	// enough to last until the next frame, should it take longer than this one
+	double queue = bound(VOIP_JITTER_QUEUE, 2 * cls.trueframetime, VOIP_JITTER_QUEUE_MAX);
+	int i, samples;
+
+	for (i = 0; i < MAX_CLIENTS; i++) {
+		if (!voice.opus.jitter[i]) {
+			continue;
 		}
-		Con_DPrintf("%.1f ms of voice lost\n", missing * 2.5f);
+		while (S_RawAudioQueued(i) < queue) {
+			samples = VoipJitter_Get(voice.opus.jitter[i], voice.opus.decoder[i], pcm, cls.realtime);
+			if (!samples) {
+				break;
+			}
+			S_Voip_Amplify(pcm, samples, S_Voip_PlayerVolume(i));
+			S_RawAudio(i, (byte *)pcm, VOIP_OPUS_RATE, samples, 1, 2);
+		}
 	}
-	// a longer gap isn't covered: play on from here
-
-	samples = opus_decode(voice.opus.decoder[sender], data, bytes, pcm, VOIP_OPUS_MAX_FRAME, 0);
-	if (samples <= 0) {
-		return;
-	}
-	S_Voip_Amplify(pcm, samples, amp);
-	S_RawAudio(sender, (byte *)pcm, VOIP_OPUS_RATE, samples, 1, 2);
-	voice.decseq[sender] = seq + samples / VOIP_OPUS_SEQ_STEP;
 }
 
 // A voice packet from sender played back, whichever codec it is in
 static void S_Voip_Decode(unsigned int sender, unsigned char codec, unsigned char gen, unsigned char seq,
 	unsigned char *data, int bytes)
 {
-	float amp = S_Voip_PlayerVolume(sender);
-
 	if (codec != VOIP_SPEEX_OLD && codec != VOIP_OPUS) {
 		Com_DPrintf("skip voip codec %d\n", codec);
 		return;
@@ -467,10 +462,10 @@ static void S_Voip_Decode(unsigned int sender, unsigned char codec, unsigned cha
 
 	voice.lastspoke[sender] = cls.realtime + 0.5;
 	if (codec == VOIP_OPUS) {
-		S_Voip_DecodeOpus(sender, gen, seq, data, bytes, amp);
+		S_Voip_QueueOpus(sender, gen, seq, data, bytes);
 	}
 	else {
-		S_Voip_DecodeSpeex(sender, gen, seq, data, bytes, amp);
+		S_Voip_DecodeSpeex(sender, gen, seq, data, bytes, S_Voip_PlayerVolume(sender));
 	}
 }
 

@@ -1,0 +1,263 @@
+/*
+Copyright (C) 2026 ezQuake team
+
+This program is free software; you can redistribute it and/or
+modify it under the terms of the GNU General Public License
+as published by the Free Software Foundation; either version 2
+of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program; if not, write to the Free Software
+Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+*/
+// snd_voip_jitter.c -- one speaker's Opus packets, held briefly so they play evenly
+//
+// A speaker starts playing once their first packet has waited a little, longer
+// the more unevenly their packets arrive. A missing packet is recovered from
+// the one after it when the sender included a copy (Opus in-band FEC), else
+// concealed. A stall leaves the buffer deep; it gets back by merging packets.
+
+#include "quakedef.h"
+
+#ifdef FTE_PEXT2_VOICECHAT
+
+#include "snd_voip_jitter.h"
+
+#define STEP_SAMPLES (VOIP_JITTER_RATE / 400) // FTE counts the sequence in 2.5 ms steps
+#define STEP_MS 2.5f
+#define STEPS_PER_SECOND 400
+
+#define WAIT_MIN 20.0f     // ms the first packet waits, besides VOIP_JITTER_QUEUE...
+#define WAIT_MAX 240.0f    // ...and at most...
+#define WAIT_JITTER 2.5f   // ...growing by this many times the jitter
+#define RUN_GAP 0.3        // seconds without a packet; the sequence wraps at 0.64, so don't trust it past this
+#define IDLE_END 0.03      // seconds without a packet, besides the wait, that mean they stopped talking
+#define CONCEAL_STEPS 8    // 20 ms is covered at a time...
+#define MAX_CONCEAL 24     // ...up to 60 ms in a row
+#define MERGE_SLACK 60.0f  // ms deeper than needed before packets are merged
+#define MERGE_EVERY 5      // packets between merges, unless it's quiet
+#define MERGE_QUIET 260.0f // RMS below which it's quiet (-42 dBFS)
+
+static float VoipJitter_Wait(const voip_jitter_t *jitter)
+{
+	return bound(WAIT_MIN, WAIT_MIN + WAIT_JITTER * jitter->jitter, WAIT_MAX);
+}
+
+static double VoipJitter_StartTime(const voip_jitter_t *jitter, double arrived)
+{
+	return arrived + VOIP_JITTER_QUEUE + VoipJitter_Wait(jitter) / 1000;
+}
+
+static voip_jitter_packet_t *VoipJitter_Earliest(voip_jitter_t *jitter)
+{
+	voip_jitter_packet_t *earliest = NULL;
+	int i;
+
+	for (i = 0; i < VOIP_JITTER_PACKETS; i++) {
+		voip_jitter_packet_t *packet = &jitter->packets[i];
+
+		if (packet->used && (!earliest || packet->step < earliest->step)) {
+			earliest = packet;
+		}
+	}
+	return earliest;
+}
+
+// Milliseconds of voice waiting, pauses not counted
+static float VoipJitter_Depth(const voip_jitter_t *jitter)
+{
+	int i, steps = 0;
+
+	for (i = 0; i < VOIP_JITTER_PACKETS; i++) {
+		if (jitter->packets[i].used) {
+			steps += jitter->packets[i].steps;
+		}
+	}
+	return steps * STEP_MS;
+}
+
+void VoipJitter_Break(voip_jitter_t *jitter)
+{
+	jitter->running = false;
+}
+
+void VoipJitter_Put(voip_jitter_t *jitter, unsigned char generation, unsigned char sequence,
+	const unsigned char *data, int bytes, double now)
+{
+	voip_jitter_packet_t *packet;
+	double elapsed = now - jitter->newest_at;
+	qbool restart = false;
+	int samples, step, steps, i;
+
+	if (bytes <= 0 || bytes > VOIP_JITTER_MAX_BYTES) {
+		return;
+	}
+	samples = opus_packet_get_nb_samples(data, bytes, VOIP_JITTER_RATE);
+	if (samples <= 0 || samples > VOIP_JITTER_MAX_SAMPLES) {
+		return;
+	}
+	steps = samples / STEP_SAMPLES;
+
+	if (!jitter->running || jitter->generation != generation || elapsed < 0 || elapsed > RUN_GAP) {
+		// after whatever is still waiting, with the pause in between
+		step = jitter->end + (int)(bound(0, elapsed, 1) * STEPS_PER_SECOND);
+		step = max(step, jitter->next);
+		jitter->offset = step - sequence;
+		jitter->generation = generation;
+		jitter->running = true;
+		restart = true;
+	}
+	else {
+		// the sequence is a byte: of the steps it can mean, the one nearest what the clock says
+		int expected = jitter->newest + (int)(elapsed * STEPS_PER_SECOND);
+
+		step = expected + (signed char)(unsigned char)(sequence + jitter->offset - expected);
+		if (step <= jitter->newest) {
+			return; // a repeat: the netchan drops what comes out of order
+		}
+		jitter->jitter += (fabs(elapsed * 1000 - (step - jitter->newest) * STEP_MS) - jitter->jitter) / 16;
+	}
+	jitter->newest = step;
+	jitter->newest_at = now;
+	jitter->end = step + steps;
+
+	if (jitter->playing && step + steps <= jitter->next) {
+		return; // too late, it has been concealed
+	}
+
+	packet = VoipJitter_Earliest(jitter);
+	if (!jitter->playing && !packet) {
+		jitter->start_at = VoipJitter_StartTime(jitter, now);
+	}
+	for (i = 0; i < VOIP_JITTER_PACKETS; i++) { // full: the earliest gives way
+		if (!jitter->packets[i].used) {
+			packet = &jitter->packets[i];
+			break;
+		}
+	}
+	packet->used = true;
+	packet->restart = restart;
+	packet->step = step;
+	packet->steps = steps;
+	packet->arrived = now;
+	packet->bytes = bytes;
+	memcpy(packet->data, data, bytes);
+}
+
+// A packet that is due, decoded and its place freed
+static int VoipJitter_Decode(voip_jitter_t *jitter, voip_jitter_packet_t *packet, OpusDecoder *decoder, short *pcm)
+{
+	int samples;
+
+	if (packet->restart) {
+		opus_decoder_ctl(decoder, OPUS_RESET_STATE);
+	}
+	samples = opus_decode(decoder, packet->data, packet->bytes, pcm, VOIP_JITTER_MAX_SAMPLES, 0);
+	jitter->next = packet->step + packet->steps;
+	jitter->concealed = 0;
+	packet->used = false;
+	return max(samples, 0);
+}
+
+static qbool VoipJitter_Quiet(const short *pcm, int samples)
+{
+	float sum = 0;
+	int i;
+
+	for (i = 0; i < samples; i++) {
+		sum += (float)pcm[i] * pcm[i];
+	}
+	return sum < MERGE_QUIET * MERGE_QUIET * samples;
+}
+
+// When more waits than is needed, the packet after this one is faded in over it: two in the time of one
+static void VoipJitter_Merge(voip_jitter_t *jitter, OpusDecoder *decoder, short *pcm, int samples)
+{
+	voip_jitter_packet_t *packet = VoipJitter_Earliest(jitter);
+	short second[VOIP_JITTER_MAX_SAMPLES];
+	int i;
+
+	jitter->since_merge++;
+	if (!packet || packet->restart || packet->step != jitter->next || packet->steps * STEP_SAMPLES != samples) {
+		return;
+	}
+	if (VoipJitter_Depth(jitter) <= VoipJitter_Wait(jitter) + MERGE_SLACK) {
+		return;
+	}
+	if (jitter->since_merge < MERGE_EVERY && !VoipJitter_Quiet(pcm, samples)) {
+		return;
+	}
+	if (VoipJitter_Decode(jitter, packet, decoder, second) != samples) {
+		return;
+	}
+	for (i = 0; i < samples; i++) {
+		pcm[i] += (second[i] - pcm[i]) * (i + 0.5f) / samples;
+	}
+	jitter->since_merge = 0;
+}
+
+int VoipJitter_Get(voip_jitter_t *jitter, OpusDecoder *decoder, short *pcm, double now)
+{
+	voip_jitter_packet_t *packet;
+	int samples, gap;
+
+	while (true) {
+		packet = VoipJitter_Earliest(jitter);
+
+		if (!jitter->playing) {
+			if (!packet || now < jitter->start_at) {
+				return 0;
+			}
+			jitter->playing = true;
+			jitter->next = packet->step;
+			jitter->concealed = 0;
+		}
+
+		if (!packet) {
+			if (now - jitter->newest_at > IDLE_END + VoipJitter_Wait(jitter) / 1000 || jitter->concealed >= MAX_CONCEAL) {
+				jitter->playing = false;
+				return 0;
+			}
+			// most likely late, not lost: it still plays when it comes, and the next ones have longer to arrive
+			jitter->concealed += CONCEAL_STEPS;
+			return max(opus_decode(decoder, NULL, 0, pcm, CONCEAL_STEPS * STEP_SAMPLES, 0), 0);
+		}
+
+		gap = packet->step - jitter->next;
+		if (gap > 0 && (packet->restart || jitter->concealed + gap > MAX_CONCEAL)) {
+			// a pause, or too much lost to cover: what follows starts over
+			jitter->playing = false;
+			jitter->start_at = VoipJitter_StartTime(jitter, packet->arrived);
+			continue;
+		}
+		if (gap > 0) {
+			break;
+		}
+
+		samples = VoipJitter_Decode(jitter, packet, decoder, pcm);
+		if (samples) {
+			VoipJitter_Merge(jitter, decoder, pcm, samples);
+			return samples;
+		}
+	}
+
+	// Something is missing. The packet after it may have a copy of what was just before itself.
+	if (gap <= packet->steps) {
+		samples = opus_decode(decoder, packet->data, packet->bytes, pcm, gap * STEP_SAMPLES, 1);
+	}
+	else {
+		gap = min(gap, CONCEAL_STEPS);
+		samples = opus_decode(decoder, NULL, 0, pcm, gap * STEP_SAMPLES, 0);
+	}
+	jitter->next += gap;
+	jitter->concealed += gap;
+	return max(samples, 0);
+}
+
+#endif
