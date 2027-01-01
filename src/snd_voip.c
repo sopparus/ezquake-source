@@ -180,6 +180,9 @@ static qbool S_Voip_InitOpus (void)
 		Com_Printf ("voip: couldn't create the Opus encoder\n");
 		return false;
 	}
+	// a low quality copy of each frame in the packet after it, for when that one is lost
+	opus_encoder_ctl (voice.opus.encoder, OPUS_SET_INBAND_FEC (1));
+	opus_encoder_ctl (voice.opus.encoder, OPUS_SET_PACKET_LOSS_PERC (10));
 	return true;
 }
 
