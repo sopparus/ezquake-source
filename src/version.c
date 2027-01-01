@@ -111,6 +111,9 @@ void CL_Version_f (void)
 	}
 #endif
 
+#ifdef WITH_SPEEX
+	Con_Printf("Portions of this software (RNNoise) are copyright (c) 2017 Mozilla, 2007-2017 Jean-Marc Valin, 2005-2017 Xiph.Org Foundation, 2003-2004 Mark Borgerding.\n");
+#endif
 #ifdef EZ_FREETYPE_SUPPORT
 	Con_Printf("Portions of this software are copyright (c) 2018 The FreeType Project(www.freetype.org). All rights reserved.\n");
 #endif

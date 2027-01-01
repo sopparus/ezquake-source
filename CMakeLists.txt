@@ -1027,6 +1027,21 @@ target_compile_definitions(ezquake PRIVATE
         PCRE2_CODE_UNIT_WIDTH=8
 )
 
+# A library of its own, so that our warnings don't apply to it
+if(HAVE_SPEEX AND HAVE_SPEEXDSP)
+    add_library(rnnoise STATIC
+            ${SOURCE_DIR}/rnnoise/celt_lpc.c
+            ${SOURCE_DIR}/rnnoise/denoise.c
+            ${SOURCE_DIR}/rnnoise/kiss_fft.c
+            ${SOURCE_DIR}/rnnoise/pitch.c
+            ${SOURCE_DIR}/rnnoise/rnn.c
+            ${SOURCE_DIR}/rnnoise/rnn_data.c
+    )
+    target_include_directories(rnnoise SYSTEM INTERFACE ${SOURCE_DIR}/rnnoise)
+    target_compile_definitions(rnnoise PRIVATE _USE_MATH_DEFINES)
+    target_compile_options(rnnoise PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,/w,-w>)
+endif()
+
 if(USE_SYSTEM_LIBS)
     include(FetchContent)
     FetchContent_Declare(libqwz
@@ -1065,6 +1080,7 @@ target_link_libraries(ezquake PRIVATE
         $<$<AND:$<BOOL:${HAVE_SPEEX}>,$<BOOL:${HAVE_SPEEXDSP}>>:Dep::Speex>
         $<$<AND:$<BOOL:${HAVE_SPEEX}>,$<BOOL:${HAVE_SPEEXDSP}>>:Dep::SpeexDSP>
         $<$<AND:$<BOOL:${HAVE_SPEEX}>,$<BOOL:${HAVE_SPEEXDSP}>>:Dep::Opus>
+        $<$<AND:$<BOOL:${HAVE_SPEEX}>,$<BOOL:${HAVE_SPEEXDSP}>>:rnnoise>
 
         OpenGL::GL
         Threads::Threads
