@@ -111,6 +111,13 @@ void CL_Version_f (void)
 	}
 #endif
 
+#ifdef WITH_SPEEX
+	{
+		extern const unsigned char COPYING[]; // src/rnnoise/COPYING
+
+		Con_Printf("This software includes RNNoise:\n\n%s\n", (const char *)COPYING);
+	}
+#endif
 #ifdef EZ_FREETYPE_SUPPORT
 	Con_Printf("Portions of this software are copyright (c) 2018 The FreeType Project(www.freetype.org). All rights reserved.\n");
 #endif

@@ -1,0 +1,7 @@
+RNNoise v0.1.1, https://github.com/xiph/rnnoise, BSD 3-clause (COPYING).
+
+Removes noise from the microphone in voice chat and tells how likely it is
+that someone is speaking.
+
+Only the files needed are here. The variable length arrays in celt_lpc.c and
+pitch.c have been given the sizes denoise.c needs, as MSVC has none.
