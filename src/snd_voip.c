@@ -46,6 +46,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define VOIP_OPUS_MIN_BITRATE 6000
 #define VOIP_OPUS_MAX_BITRATE 64000
 #define VOIP_RNNOISE_FRAME 480 // 10 ms, what RNNoise takes
+#define VOIP_SPEECH 0.35f // how sure RNNoise must be that it is speech, for voice activation
 #define VOIP_OPUS_MAX_PACKET (VOIP_OPUS_MAX_BITRATE / 400) // bytes in a 20 ms frame at the highest bitrate
 
 // FTEQW type and naming compatibility
@@ -540,10 +541,11 @@ static void S_Voip_ResetDenoise(void)
 	}
 }
 
-// Removes the noise from one Opus frame of the capture
-static void S_Voip_Denoise(short *pcm)
+// Removes the noise from one Opus frame of the capture; returns how likely it is that it was speech, 0-1
+static float S_Voip_Denoise(short *pcm)
 {
 	float samples[VOIP_RNNOISE_FRAME];
+	float speech = 0, likely;
 	int i, j;
 
 	for (i = 0; i < VOIP_OPUS_FRAME; i += VOIP_RNNOISE_FRAME) {
@@ -551,11 +553,13 @@ static void S_Voip_Denoise(short *pcm)
 			// inaudible; without it digital silence ends in denormals, which are slow
 			samples[j] = pcm[i + j] + (j & 1 ? 0.01f : -0.01f);
 		}
-		rnnoise_process_frame(voice.denoise, samples, samples);
+		likely = rnnoise_process_frame(voice.denoise, samples, samples);
+		speech = max(speech, likely);
 		for (j = 0; j < VOIP_RNNOISE_FRAME; j++) {
 			pcm[i + j] = bound(-32768, samples[j], 32767);
 		}
 	}
+	return speech;
 }
 
 // One Speex frame of the capture into out, behind a length byte; returns the bytes used
@@ -631,6 +635,10 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 	unsigned int samps;
 	unsigned int minroom;//in bytes, left in outbuf for another frame
 	float level, f;
+	float framelevel;
+	float speech = 0;//likelihood
+	qbool heard = false;//a frame that is both loud enough and speech
+	qbool quiet;
 	float micamp = cl_voip_micamp.value;
 	qbool canwrite = buf && cl_voip_play.integer && (cls.fteprotocolextensions2 & FTE_PEXT2_VOICECHAT);
 	qbool voipsendenable = canwrite || cl_voip_test.integer;
@@ -714,15 +722,21 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 	for (encpos = 0, outpos = 0; voice.capturepos - encpos >= voice.encframesize * 2 && sizeof (outbuf) - outpos > minroom; encpos += voice.encframesize * 2) {
 		start = (short*)(voice.capturebuf + encpos);
 
-		if (voice.denoise)
-			S_Voip_Denoise (start);
+		if (voice.denoise) {
+			speech = S_Voip_Denoise (start);
+		}
 		speex_preprocess_run (voice.preproc, start);
 
+		framelevel = 0;
 		for (i = 0; i < voice.encframesize; i++) {
 			f = start[i] * micamp;
 			start[i] = bound (-32768, f, 32767);
 			f = (float)abs(start[i]);
-			level += f*f;
+			framelevel += f*f;
+		}
+		level += framelevel;
+		if (speech >= VOIP_SPEECH && (3000 * framelevel) / (32767.0f * 32767 * voice.encframesize) >= cl_voip_vad_threshhold.integer) {
+			heard = true;
 		}
 		samps += voice.encframesize;
 
@@ -741,8 +755,13 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 		float nl = (3000 * level) / (32767.0f * 32767 * samps);
 
 		voice.voiplevel = (voice.voiplevel * 7 + nl) / 8;
-		if (voice.voiplevel < cl_voip_vad_threshhold.integer && !(cl_voip_send.integer & 2)) {
-			/*try and dump it, it was too quiet, and they're not pressing +voip*/
+		quiet = voice.voiplevel < cl_voip_vad_threshhold.integer;
+		if (voice.denoise) {
+			/*knows clicks from speech, so there is no need to wait for the smoothed level*/
+			quiet = !heard;
+		}
+		if (quiet && !(cl_voip_send.integer & 2)) {
+			/*try and dump it, it was too quiet or not speech, and they're not pressing +voip*/
 			if (voice.keeps > samps) {
 				/*but not instantly*/
 				voice.keeps -= samps;
@@ -873,10 +892,10 @@ int S_Voip_Loudness(void)
 {
 	qbool ignorevad = cl_voip_showmeter.integer == 2;
 
-	if (voice.voiplevel > 100)
-		return 100;
 	if (!voice.driverctx || (!ignorevad && voice.dumps))
 		return -1;
+	if (voice.voiplevel > 100)
+		return 100;
 	return voice.voiplevel;
 }
 
@@ -895,7 +914,10 @@ qbool S_Voip_Speaking(unsigned int plno)
 	}
 
 	if (plno == cl.playernum) {
-		return voice.voiplevel >= cl_voip_vad_threshhold.integer || (cl_voip_send.integer & 2);
+		if (voice.denoise && voice.voiplevel >= 0 && !voice.dumps) {
+			return true;
+		}
+		return (!voice.denoise && voice.voiplevel >= cl_voip_vad_threshhold.integer) || (cl_voip_send.integer & 2);
 	}
 
 	return plno < MAX_CLIENTS && voice.lastspoke[plno] > cls.realtime;
