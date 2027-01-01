@@ -2900,6 +2900,7 @@
       "default": "15",
       "desc": "This is the threshhold for voice-activation-detection when sending voip data.",
       "group-id": "32",
+      "remarks": "With Opus it also has to sound like speech, so a lower value doesn't let much noise through. Decimals are ignored.",
       "type": "float"
     },
     "cl_warncmd": {
