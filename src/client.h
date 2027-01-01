@@ -1347,6 +1347,8 @@ void S_Capture_Shutdown(void);
 int S_Voip_Loudness(void);
 void S_Voip_MapChange(void);
 void S_Voip_Parse(void);
+void S_Voip_Update(void);
+void S_Voip_ClearAll(void);
 void S_Voip_Ignore(unsigned int slot, qbool ignore);
 float S_VoipVoiceTransmitVolume(void);
 #else

@@ -764,6 +764,7 @@ set(client_headers
         ${SOURCE_DIR}/settings.h
         ${SOURCE_DIR}/settings_page.h
         ${SOURCE_DIR}/demo_spawnwarn.h
+        ${SOURCE_DIR}/snd_voip_jitter.h
         ${SOURCE_DIR}/stats_grid.h
         ${SOURCE_DIR}/sys.h
         ${SOURCE_DIR}/teamplay.h
@@ -884,6 +885,7 @@ set(client
         ${SOURCE_DIR}/snd_mix.c
         ${SOURCE_DIR}/snd_qizmo.c
         ${SOURCE_DIR}/snd_voip.c
+        ${SOURCE_DIR}/snd_voip_jitter.c
         ${SOURCE_DIR}/stats_grid.c
         ${SOURCE_DIR}/sys_sdl2.c
         ${SOURCE_DIR}/teamplay.c
