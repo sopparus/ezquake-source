@@ -46,6 +46,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define VOIP_OPUS_MIN_BITRATE 6000
 #define VOIP_OPUS_MAX_BITRATE 64000
 #define VOIP_RNNOISE_FRAME 480 // 10 ms, what RNNoise takes
+#define VOIP_PREROLL 2 // frames from just before voice activation that are sent first
 #define VOIP_SPEECH 0.35f // how sure RNNoise must be that it is speech, for voice activation
 #define VOIP_OPUS_MAX_PACKET (VOIP_OPUS_MAX_BITRATE / 400) // bytes in a 20 ms frame at the highest bitrate
 
@@ -129,6 +130,13 @@ static struct
 	float voiplevel;	/*your own voice level*/
 	unsigned int dumps;	/*trigger a new generation thing after a bit*/
 	unsigned int keeps;	/*for vad_delay*/
+
+	struct {
+		unsigned char data[1024];	/*as S_Voip_EncodeOpus wrote it*/
+		unsigned int bytes;
+	} preroll[VOIP_PREROLL];	/*the last Opus frames not sent, for when voice activation opens*/
+	unsigned int prerolls;
+	qbool online;	/*if what is captured can be sent, not just tested*/
 
 	void *driverctx;	/*capture driver context*/
 } voice;
@@ -606,6 +614,43 @@ static void S_Voip_SendOpus(unsigned char clc, sizebuf_t *buf, unsigned char seq
 	}
 }
 
+// Keeps the last of the packets S_Voip_Transmit didn't send
+static void S_Voip_KeepPreroll(const unsigned char *packets, unsigned int bytes)
+{
+	unsigned int pos, len;
+
+	for (pos = 0; pos + 2 <= bytes; pos += len) {
+		len = 2 + (packets[pos] | (packets[pos + 1] << 8));
+		if (voice.prerolls == VOIP_PREROLL) {
+			voice.prerolls--;
+			memmove(voice.preroll, voice.preroll + 1, voice.prerolls * sizeof(voice.preroll[0]));
+		}
+		memcpy(voice.preroll[voice.prerolls].data, packets + pos, len);
+		voice.preroll[voice.prerolls].bytes = len;
+		voice.prerolls++;
+	}
+}
+
+// Sends the last of what was kept that leaves room for the packets after it, the first of which has seq
+static void S_Voip_SendPreroll(unsigned char clc, sizebuf_t *buf, unsigned char seq, int reserved)
+{
+	unsigned int i = 0;
+
+	if (buf) {
+		for (i = voice.prerolls; i > 0; i--) {
+			reserved += voice.preroll[i - 1].bytes + 3;
+			if (buf->maxsize - buf->cursize < reserved) {
+				break;
+			}
+		}
+	}
+	seq -= (voice.prerolls - i) * (VOIP_OPUS_FRAME / VOIP_OPUS_SEQ_STEP);
+	for (; i < voice.prerolls; i++, seq += VOIP_OPUS_FRAME / VOIP_OPUS_SEQ_STEP) {
+		S_Voip_SendOpus(clc, buf, seq, voice.preroll[i].data, voice.preroll[i].bytes);
+	}
+	voice.prerolls = 0;
+}
+
 // Called just prior to sending command to server
 void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 {
@@ -621,6 +666,7 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 	float framelevel;
 	float speech = 0;//likelihood
 	qbool heard = false;//a frame that is both loud enough and speech
+	unsigned int heardpos = 0, heardsamps = 0;//in outbuf and captured, before the first such frame
 	qbool quiet;
 	float micamp = cl_voip_micamp.value;
 	qbool canwrite = buf && cl_voip_play.integer && (cls.fteprotocolextensions2 & FTE_PEXT2_VOICECHAT);
@@ -634,13 +680,15 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 
 	voipsendenable = cl_voip_send.integer > 0;
 
-	if (voice.driverctx && voice.enccodec != S_Voip_Codec ()) {
-		/*the codec changed: capture again at its rate*/
+	if (voice.driverctx && (voice.enccodec != S_Voip_Codec () || (canwrite && !voice.online))) {
+		/*the codec changed: capture again at its rate. or it was only a test until now, which nobody else should hear*/
 		S_Voip_CloseCapture ();
 		voice.capturepos = 0;
+		voice.keeps = 0;
 		voice.wantsend = false;
 		voicevolumemod = 1;
 	}
+	voice.online = canwrite;
 
 	if (!voice.driverctx) {
 		voice.voiplevel = -1;
@@ -670,6 +718,7 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 		voice.wantsend = true;
 		if (!voice.capturepos) {	/*if we were actually still sending, it was probably only off for a single frame, in which case don't reset it*/
 			voice.dumps = 0;
+			voice.prerolls = 0;
 			voice.generation++;
 			voice.encsequence = 0;
 			speex_bits_reset (&voice.speex.encbits);
@@ -716,8 +765,10 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 			framelevel += f*f;
 		}
 		level += framelevel;
-		if (speech >= VOIP_SPEECH && (3000 * framelevel) / (32767.0f * 32767 * voice.encframesize) >= cl_voip_vad_threshhold.integer) {
+		if (speech >= VOIP_SPEECH && (3000 * framelevel) / (32767.0f * 32767 * voice.encframesize) >= cl_voip_vad_threshhold.integer && !heard) {
 			heard = true;
+			heardpos = outpos;
+			heardsamps = samps;
 		}
 		samps += voice.encframesize;
 
@@ -748,12 +799,22 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 				voice.keeps -= samps;
 			}
 			else {
+				if (voice.enccodec == VOIP_OPUS)
+					S_Voip_KeepPreroll (outbuf, outpos);
 				outpos = 0;
 				voice.dumps += samps;
 				voice.keeps = 0;
 			}
 		}
 		else {
+			if (voice.denoise && !voice.keeps && !(cl_voip_send.integer & 2)) {
+				/*it opens at that frame, no more than the preroll is sent from before it*/
+				S_Voip_KeepPreroll (outbuf, heardpos);
+				outpos -= heardpos;
+				memmove (outbuf, outbuf + heardpos, outpos);
+				initseq += heardsamps / VOIP_OPUS_SEQ_STEP;
+				samps -= heardsamps;
+			}
 			voice.keeps = voice.encsamplerate * cl_voip_vad_delay.value;
 		}
 
@@ -766,6 +827,8 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 	}
 
 	if (voice.enccodec == VOIP_OPUS) {
+		if (outpos)
+			S_Voip_SendPreroll (clc, canwrite ? buf : NULL, initseq, outpos + 3 * (samps / voice.encframesize));
 		S_Voip_SendOpus (clc, canwrite ? buf : NULL, initseq, outbuf, outpos);
 		outpos = 0;	/*sent as packets of their own*/
 	}
