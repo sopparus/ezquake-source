@@ -2896,11 +2896,18 @@
       "group-id": "32",
       "type": "float"
     },
+    "cl_voip_vad_speech": {
+      "default": "0.85",
+      "desc": "How sure voice activation must be that it hears speech before it sends, from 0 to 1.",
+      "group-id": "32",
+      "remarks": "Only used with Opus. Raise it if noise is sent, lower it if words are cut off.",
+      "type": "float"
+    },
     "cl_voip_vad_threshhold": {
       "default": "15",
       "desc": "This is the threshhold for voice-activation-detection when sending voip data.",
       "group-id": "32",
-      "remarks": "With Opus it also has to sound like speech, so a lower value doesn't let much noise through. Decimals are ignored.",
+      "remarks": "Only used with Speex, Opus uses cl_voip_vad_speech. Decimals are ignored.",
       "type": "float"
     },
     "cl_warncmd": {

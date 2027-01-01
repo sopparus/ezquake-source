@@ -47,7 +47,6 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define VOIP_OPUS_MAX_BITRATE 64000
 #define VOIP_RNNOISE_FRAME 480 // 10 ms, what RNNoise takes
 #define VOIP_PREROLL 2 // frames from just before voice activation that are sent first
-#define VOIP_SPEECH 0.35f // how sure RNNoise must be that it is speech, for voice activation
 #define VOIP_OPUS_MAX_PACKET (VOIP_OPUS_MAX_BITRATE / 400) // bytes in a 20 ms frame at the highest bitrate
 
 // FTEQW type and naming compatibility
@@ -65,6 +64,7 @@ void CL_SendClientCommand (qbool reliable, char *format, ...);
 static cvar_t s_inputdevice = { "s_inputdevice", "0" };                                // SDL device to use as microphone
 static cvar_t cl_voip_send = { "cl_voip_send", "0", CVAR_NOTFROMSERVER };                                  // Sends voice-over-ip data to the server whenever it is set.
 static cvar_t cl_voip_vad_threshhold = { "cl_voip_vad_threshhold", "15", CVAR_NOTFROMSERVER };             // This is the threshhold for voice-activation-detection when sending voip data.
+static cvar_t cl_voip_vad_speech = { "cl_voip_vad_speech", "0.85", CVAR_NOTFROMSERVER };                   // With Opus: how sure it must be that it is speech, 0-1, for voice activation
 static cvar_t cl_voip_vad_delay = { "cl_voip_vad_delay", "0.3", CVAR_NOTFROMSERVER };                      // Keeps sending voice data for this many seconds after voice activation would normally stop.
 static cvar_t cl_voip_capturingvol = { "cl_voip_capturingvol", "1" };                  // Multiplier applied while capturing, to avoid your audio from being heard by others.
 static cvar_t cl_voip_play = { "cl_voip_play", "1", CVAR_NONE, S_Voip_Play_Callback }; // Enables voip playback from other clients connected to server.
@@ -674,9 +674,8 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 	unsigned int samps;
 	unsigned int minroom;//in bytes, left in outbuf for another frame
 	float level, f;
-	float framelevel;
 	float speech = 0;//likelihood
-	qbool heard = false;//a frame that is both loud enough and speech
+	qbool heard = false;//a frame of speech
 	unsigned int heardpos = 0, heardsamps = 0;//in outbuf and captured, before the first such frame
 	qbool quiet;
 	float micamp = cl_voip_micamp.value;
@@ -772,15 +771,13 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 		}
 		speex_preprocess_run (voice.preproc, start);
 
-		framelevel = 0;
 		for (i = 0; i < voice.encframesize; i++) {
 			f = start[i] * micamp;
 			start[i] = bound (-32768, f, 32767);
 			f = (float)abs(start[i]);
-			framelevel += f*f;
+			level += f*f;
 		}
-		level += framelevel;
-		if (speech >= VOIP_SPEECH && (3000 * framelevel) / (32767.0f * 32767 * voice.encframesize) >= cl_voip_vad_threshhold.integer && !heard) {
+		if (voice.denoise && speech >= cl_voip_vad_speech.value && !heard) {
 			heard = true;
 			heardpos = outpos;
 			heardsamps = samps;
@@ -804,7 +801,7 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 		voice.voiplevel = (voice.voiplevel * 7 + nl) / 8;
 		quiet = voice.voiplevel < cl_voip_vad_threshhold.integer;
 		if (voice.denoise) {
-			/*knows clicks from speech, so there is no need to wait for the smoothed level*/
+			/*knows speech from noise, and quiet speech counts too*/
 			quiet = !heard;
 		}
 		if (quiet && !(cl_voip_send.integer & 2)) {
@@ -922,6 +919,7 @@ void S_Voip_RegisterCvars (void)
 	Cvar_SetCurrentGroup (CVAR_GROUP_SOUND);
 	Cvar_Register (&cl_voip_send);
 	Cvar_Register (&cl_voip_vad_threshhold);
+	Cvar_Register (&cl_voip_vad_speech);
 	Cvar_Register (&cl_voip_vad_delay);
 	Cvar_Register (&cl_voip_capturingvol);
 	Cvar_Register (&cl_voip_play);
