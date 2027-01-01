@@ -324,7 +324,7 @@ static unsigned int S_CaptureDriverUpdate (void* driverContext, unsigned char* b
 	SDL_AudioStream *capture_stream = (SDL_AudioStream *)driverContext;
 	int available = SDL_GetAudioStreamAvailable (capture_stream);
 
-	if (available > minBytes) {
+	if (available >= minBytes) {
 		int got = SDL_GetAudioStreamData (capture_stream, buffer, maxBytes);
 		return got > 0 ? (unsigned int)got : 0;
 	}
@@ -768,6 +768,9 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 	level = 0;
 	samps = 0;
 	for (encpos = 0, outpos = 0; voice.capturepos - encpos >= voice.encframesize * 2 && sizeof (outbuf) - outpos > minroom; encpos += voice.encframesize * 2) {
+		if (encpos && voice.capturepos - encpos < 2 * voice.encframesize * 2) {
+			break;	/*the last one waits, for each takes time*/
+		}
 		start = (short*)(voice.capturebuf + encpos);
 
 		if (voice.denoise) {
