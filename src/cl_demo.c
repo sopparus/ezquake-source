@@ -2247,6 +2247,9 @@ qbool CL_GetDemoMessage (void)
 		if (cls.demoseeking && cls.demotime <= demotime && cls.state >= ca_active)
 		{
 			cls.demoseeking = DST_SEEKING_NONE;
+#ifdef FTE_PEXT2_VOICECHAT
+			S_Voip_ClearAll();
+#endif
 			// Temp entities were skipped while seeking, so scripted effects
 			// still alive, such as long-lived decals, are from before the jump.
 			PScript_ClearParticles();
