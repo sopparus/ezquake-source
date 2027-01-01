@@ -825,6 +825,10 @@ void S_StopAllSounds(void)
 	if (!shw)
 		return;
 
+#ifdef FTE_PEXT2_VOICECHAT
+	S_Voip_ClearAll();
+#endif
+
 	total_channels = MAX_DYNAMIC_CHANNELS + NUM_AMBIENTS; // no statics
 
 	S_LockMixer();
@@ -952,6 +956,10 @@ void S_Update (vec3_t origin, vec3_t forward, vec3_t right, vec3_t up)
 
 	if (!snd_initialized || !snd_started || !shw)
 		return;
+
+#ifdef FTE_PEXT2_VOICECHAT
+	S_Voip_Update();
+#endif
 
 	S_LockMixer();
 
@@ -1308,6 +1316,25 @@ static streaming_t * S_RawGetFreeStream(int sourceid)
 	}
 
 	return free;
+}
+
+// Seconds of a source's audio the mixer has yet to play
+double S_RawAudioQueued(int sourceid)
+{
+	double queued = 0;
+	streaming_t *s;
+	int i;
+
+	S_LockMixer();
+	s = S_RawGetFreeStream(sourceid);
+	for (i = 0; s && s->inuse && i < total_channels; i++) {
+		if (channels[i].sfx == &s->sfx) {
+			queued = (double)(channels[i].end - shw->paintedtime) / shw->khz;
+			break;
+		}
+	}
+	S_UnlockMixer();
+	return queued;
 }
 
 // Streaming audio.
