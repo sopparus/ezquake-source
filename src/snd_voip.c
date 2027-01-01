@@ -28,6 +28,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifdef FTE_PEXT2_VOICECHAT
 
+#include <rnnoise.h>
 #include <speex/speex.h>
 #include <speex/speex_preprocess.h>
 #include <opus.h>
@@ -44,6 +45,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define VOIP_OPUS_MAX_CONCEAL 24 // lost steps (60 ms) covered by concealment
 #define VOIP_OPUS_MIN_BITRATE 6000
 #define VOIP_OPUS_MAX_BITRATE 64000
+#define VOIP_RNNOISE_FRAME 480 // 10 ms, what RNNoise takes
 #define VOIP_OPUS_MAX_PACKET (VOIP_OPUS_MAX_BITRATE / 400) // bytes in a 20 ms frame at the highest bitrate
 
 // FTEQW type and naming compatibility
@@ -115,7 +117,8 @@ static struct
 	int enccodec;	/*codec we capture and send with*/
 	unsigned int encsamplerate;
 	unsigned int encframesize;
-	SpeexPreprocessState *preproc;	/*denoises and levels the capture, at the codec's rate and frame size*/
+	SpeexPreprocessState *preproc;	/*levels the capture, and denoises it without RNNoise, at the codec's rate and frame size*/
+	DenoiseState *denoise;	/*RNNoise, for Opus only: it needs 48 kHz*/
 
 	unsigned char capturebuf[32768]; /*pending data*/
 	unsigned int capturepos;/*amount of pending data*/
@@ -341,6 +344,10 @@ static void S_Voip_OpenCapture (void)
 		speex_preprocess_state_destroy (voice.preproc);
 		voice.preproc = NULL;
 	}
+	else if (voice.enccodec == VOIP_OPUS && (voice.denoise = rnnoise_create (NULL))) {
+		on = 0;
+		speex_preprocess_ctl (voice.preproc, SPEEX_PREPROCESS_SET_DENOISE, &on);
+	}
 }
 
 // Closes what S_Voip_OpenCapture opened
@@ -351,6 +358,10 @@ static void S_Voip_CloseCapture (void)
 	if (voice.preproc) {
 		speex_preprocess_state_destroy (voice.preproc);
 		voice.preproc = NULL;
+	}
+	if (voice.denoise) {
+		rnnoise_destroy (voice.denoise);
+		voice.denoise = NULL;
 	}
 }
 
@@ -518,6 +529,35 @@ void S_Voip_Parse (void)
 	S_Voip_Decode (sender, codec, gen, seq, data, bytes);
 }
 
+// Forgets what was captured before. What it still holds of that would be heard when sending starts again.
+static void S_Voip_ResetDenoise(void)
+{
+	DenoiseState *fresh;
+
+	if (voice.denoise && (fresh = rnnoise_create(NULL))) {
+		rnnoise_destroy(voice.denoise);
+		voice.denoise = fresh;
+	}
+}
+
+// Removes the noise from one Opus frame of the capture
+static void S_Voip_Denoise(short *pcm)
+{
+	float samples[VOIP_RNNOISE_FRAME];
+	int i, j;
+
+	for (i = 0; i < VOIP_OPUS_FRAME; i += VOIP_RNNOISE_FRAME) {
+		for (j = 0; j < VOIP_RNNOISE_FRAME; j++) {
+			// inaudible; without it digital silence ends in denormals, which are slow
+			samples[j] = pcm[i + j] + (j & 1 ? 0.01f : -0.01f);
+		}
+		rnnoise_process_frame(voice.denoise, samples, samples);
+		for (j = 0; j < VOIP_RNNOISE_FRAME; j++) {
+			pcm[i + j] = bound(-32768, samples[j], 32767);
+		}
+	}
+}
+
 // One Speex frame of the capture into out, behind a length byte; returns the bytes used
 static unsigned int S_Voip_EncodeSpeex(short *pcm, unsigned char *out, unsigned int outsize)
 {
@@ -644,6 +684,7 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 			voice.encsequence = 0;
 			speex_bits_reset (&voice.speex.encbits);
 			opus_encoder_ctl (voice.opus.encoder, OPUS_RESET_STATE);
+			S_Voip_ResetDenoise ();
 		}
 		else {
 			voice.capturepos += S_CaptureDriverUpdate (voice.driverctx, (unsigned char*)voice.capturebuf + voice.capturepos, 1, sizeof (voice.capturebuf) - voice.capturepos);
@@ -673,6 +714,8 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 	for (encpos = 0, outpos = 0; voice.capturepos - encpos >= voice.encframesize * 2 && sizeof (outbuf) - outpos > minroom; encpos += voice.encframesize * 2) {
 		start = (short*)(voice.capturebuf + encpos);
 
+		if (voice.denoise)
+			S_Voip_Denoise (start);
 		speex_preprocess_run (voice.preproc, start);
 
 		for (i = 0; i < voice.encframesize; i++) {

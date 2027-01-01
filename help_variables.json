@@ -2759,7 +2759,7 @@
     },
     "cl_voip_codec": {
       "default": "1",
-      "desc": "Codec your voice is sent with. Voice from others is played back in either codec.",
+      "desc": "Codec your voice is sent with. Voice from others is played back in either codec. With Opus, RNNoise removes noise from your microphone.",
       "group-id": "32",
       "remarks": "Clients older than Opus support don't hear Opus voice.",
       "type": "enum",
