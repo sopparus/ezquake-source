@@ -2822,7 +2822,7 @@
       "default": "0",
       "desc": "Enable sending of voice (voip) to the server.",
       "group-id": "32",
-      "remarks": "Commands +void / -void emulate toggling this value to 2.",
+      "remarks": "Commands +voip / -voip emulate toggling this value to 2. Voice activation with Opus also sends up to 40 ms from just before it opened, or before +voip.",
       "type": "enum",
       "values": [
         {
