@@ -78,6 +78,7 @@ void Cmd_ForwardToServer (void) {
 		SZ_Print (&cls.netchan.message, " ");
 		SZ_Print (&cls.netchan.message, Cmd_Args());
 	}
+	CL_VoiceTargetChanged (Cmd_Argv(0));
 }
 
 // don't forward the first argument
@@ -167,6 +168,7 @@ void CL_ForwardToServer_f (void) {
 		else
 // Added by VVD }
 			SZ_Print (&cls.netchan.message, Cmd_Args());
+		CL_VoiceTargetChanged (Cmd_Argv(1));
 	}
 }
 

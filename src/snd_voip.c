@@ -127,6 +127,8 @@ static struct
 	unsigned char decgen[MAX_CLIENTS];	/*last generation. if it changes, we flush the decoder to reset packet loss*/
 	unsigned char deccodec[MAX_CLIENTS];	/*codec of the last packet. if it changes, the decoder starts over too*/
 	float lastspoke[MAX_CLIENTS];	/*time when they're no longer considered talking. if future, they're talking*/
+	unsigned char newestgen[MAX_CLIENTS];	/*newest generation that has come*/
+	double newestgen_until[MAX_CLIENTS];	/*time when an earlier one is no longer late, but someone starting over*/
 
 	int enccodec;	/*codec we capture and send with*/
 	unsigned int encsamplerate;
@@ -398,6 +400,37 @@ static void S_Voip_OpenCapture (void)
 		S_Voip_CloseCapture ();
 }
 
+// What the microphone has isn't for those who hear it from now on: S_Voip_Transmit starts to capture anew
+void S_Voip_ForgetCaptured (void)
+{
+	if (!voice.driverctx)
+		return;
+	S_CaptureDriverStop (voice.driverctx);
+	voice.wantsend = false;
+	do {
+		voice.capturepos = 0;
+	} while (S_CaptureDriverUpdate (voice.driverctx, voice.capturebuf, 1, sizeof (voice.capturebuf)));
+	if (voice.preproc) {	/*holds the end of the last frame*/
+		memset (voice.capturebuf, 0, voice.encframesize * 2);
+		speex_preprocess_run (voice.preproc, (short *)voice.capturebuf);
+	}
+}
+
+// Voice in packets of its own and voice with the game's packets can overtake each other.
+// The decoder would start over for what is left of an earlier generation, and again for the newest.
+static qbool S_Voip_LateGeneration (unsigned int sender, unsigned char gen)
+{
+	unsigned char ahead = (gen - voice.newestgen[sender]) & 0x0f;
+
+	if (ahead >= 8 && cls.realtime < voice.newestgen_until[sender])
+		return true;
+	if (ahead) {
+		voice.newestgen[sender] = gen;
+		voice.newestgen_until[sender] = cls.realtime + 1;
+	}
+	return false;
+}
+
 typedef struct voip_data_s {
 	unsigned int sender;
 	unsigned char gen;
@@ -604,6 +637,9 @@ void S_Voip_Parse (void)
 
 	if (cl_voip_test.integer && sender == cl.playernum) {
 		return;	/*heard locally already*/
+	}
+	if (CL_VoicePackets () && S_Voip_LateGeneration (sender, gen)) {
+		return;
 	}
 	S_Voip_Decode (sender, codec, gen, seq, data, bytes);
 }
@@ -874,6 +910,15 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 		voicevolumemod = 1;
 		return;
 	}
+
+#ifdef MVD_PEXT1_VOICEPACKETS
+	if (CL_VoiceTargetPending ()) {
+		/*it's kept until the server knows who it is for, but not for long*/
+		if (voice.capturepos == sizeof (voice.capturebuf))
+			voice.capturepos = 0;
+		return;
+	}
+#endif
 
 	minroom = 64;
 	if (voice.enccodec == VOIP_OPUS) {

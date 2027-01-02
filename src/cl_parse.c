@@ -4851,6 +4851,38 @@ void CL_ParseServerMessage (void)
 	CL_SetSolidEntities ();
 }
 
+#ifdef MVD_PEXT1_VOICEPACKETS
+// net_message is a VOICE_PACKET
+void CL_ParseVoicePacket (void)
+{
+	static byte demovoice[MAX_MSGLEN * 2];
+	int start;
+
+	if (!cls.demorecording || !cls.demovoice.data) {
+		SZ_Init (&cls.demovoice, demovoice, sizeof(demovoice));
+	}
+
+	MSG_BeginReading ();
+	MSG_ReadLong ();
+	if (!Netchan_ProcessVoice (&cls.netchan, MSG_ReadLong ())) {
+		return;
+	}
+	while (msg_readcount < net_message.cursize) {
+		start = msg_readcount;
+		if (MSG_ReadByte () != svc_fte_voicechat) {
+			break;
+		}
+		S_Voip_Parse ();
+		if (msg_badread) {
+			break;
+		}
+		if (cls.demorecording && cls.demovoice.cursize + msg_readcount - start <= cls.demovoice.maxsize) {
+			SZ_Write (&cls.demovoice, net_message.data + start, msg_readcount - start);
+		}
+	}
+}
+#endif
+
 static void CL_DemoMessageBufferOverflow(struct sizebuf_s* buf, int length)
 {
 	int newsize = buf->maxsize + MAX_MSGLEN * 2;
@@ -4871,6 +4903,13 @@ static void CL_InitialiseDemoMessageIfRequired(void)
 	}
 	if (!cls.demomessage.cursize) {
 		SZ_Write(&cls.demomessage, net_message.data, 8);
+#ifdef MVD_PEXT1_VOICEPACKETS
+		// heard before this message came
+		if (cls.demovoice.cursize) {
+			SZ_Write(&cls.demomessage, cls.demovoice.data, cls.demovoice.cursize);
+			SZ_Clear(&cls.demovoice);
+		}
+#endif
 	}
 }
 
