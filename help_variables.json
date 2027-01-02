@@ -2749,6 +2749,7 @@
       "default": "24000",
       "desc": "Bitrate of your voice in bits per second when sending with Opus (6000 - 64000).",
       "group-id": "32",
+      "remarks": "At about 20000 and up, Opus can also repeat some of the previous packet, which covers for a lost one.",
       "type": "integer"
     },
     "cl_voip_capturingvol": {
