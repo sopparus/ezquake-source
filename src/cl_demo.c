@@ -2521,6 +2521,9 @@ static void CL_StopRecording (void)
 	// Finish up by closing the demo file.
 	CL_Demo_Close();
 	cls.demorecording = false;
+#ifdef MVD_PEXT1_VOICEPACKETS
+	SZ_Clear(&cls.demovoice);
+#endif
 }
 
 //
