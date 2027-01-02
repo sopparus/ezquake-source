@@ -17487,6 +17487,13 @@
       "remarks": "This is a suggestion only, the driver is free to choose a different value.\nSmaller buffer sizes generally result in lower latency, but higher CPU usage.",
       "type": "integer"
     },
+    "s_inputdevice": {
+      "default": "0",
+      "desc": "Microphone to use for voice chat.",
+      "group-id": "32",
+      "remarks": "0 is the system default, the others are numbered as the input devices in s_audiodevicelist. Takes effect at once.",
+      "type": "integer"
+    },
     "s_khz": {
       "default": "11",
       "desc": "Sets the audio sampling rate.\nIn ezQuake, this introduces artifacts which give a \"crisper\"/\"grainy\" feel to some sounds, as the interpolation is not perfect. All the original sounds are 11k, except for shaft which is 22k and will sound different when setting s_khz over 11.",
