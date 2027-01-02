@@ -2800,7 +2800,8 @@
       "default": "2",
       "desc": "Amplifies your microphone when using voip.",
       "group-id": "32",
-      "type": "integer"
+      "remarks": "With Opus your speech is first made equally loud whatever the microphone, and then amplified by this. 0 sends silence.",
+      "type": "float"
     },
     "cl_voip_play": {
       "default": "1",
@@ -2907,7 +2908,7 @@
       "default": "15",
       "desc": "This is the threshhold for voice-activation-detection when sending voip data.",
       "group-id": "32",
-      "remarks": "Only used with Speex, Opus uses cl_voip_vad_speech. Decimals are ignored.",
+      "remarks": "Only used with Speex, or if RNNoise can't be started. Opus uses cl_voip_vad_speech. Decimals are ignored.",
       "type": "float"
     },
     "cl_warncmd": {
