@@ -2760,7 +2760,7 @@
     },
     "cl_voip_codec": {
       "default": "1",
-      "desc": "Codec your voice is sent with. Voice from others is played back in either codec.",
+      "desc": "Codec your voice is sent with. Voice from others is played back in either codec. With Opus, RNNoise removes noise from your microphone.",
       "group-id": "32",
       "remarks": "Clients older than Opus support don't hear Opus voice.",
       "type": "enum",
@@ -2801,7 +2801,8 @@
       "default": "2",
       "desc": "Amplifies your microphone when using voip.",
       "group-id": "32",
-      "type": "integer"
+      "remarks": "With Opus your speech is first made equally loud whatever the microphone, and then amplified by this. 0 sends silence.",
+      "type": "float"
     },
     "cl_voip_play": {
       "default": "1",
@@ -2823,7 +2824,7 @@
       "default": "0",
       "desc": "Enable sending of voice (voip) to the server.",
       "group-id": "32",
-      "remarks": "Commands +void / -void emulate toggling this value to 2.",
+      "remarks": "Commands +voip / -voip emulate toggling this value to 2. Voice activation with Opus also sends up to 40 ms from just before it opened, or before +voip.",
       "type": "enum",
       "values": [
         {
@@ -2897,10 +2898,18 @@
       "group-id": "32",
       "type": "float"
     },
+    "cl_voip_vad_speech": {
+      "default": "0.85",
+      "desc": "How sure voice activation must be that it hears speech before it sends, from 0 to 1.",
+      "group-id": "32",
+      "remarks": "Only used with Opus. Raise it if noise is sent, lower it if words are cut off.",
+      "type": "float"
+    },
     "cl_voip_vad_threshhold": {
       "default": "15",
       "desc": "This is the threshhold for voice-activation-detection when sending voip data.",
       "group-id": "32",
+      "remarks": "Only used with Speex, Opus uses cl_voip_vad_speech. Decimals are ignored.",
       "type": "float"
     },
     "cl_warncmd": {

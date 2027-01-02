@@ -29,6 +29,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifdef FTE_PEXT2_VOICECHAT
 
+#include <rnnoise.h>
 #include <speex/speex.h>
 #include <speex/speex_preprocess.h>
 #include <opus.h>
@@ -44,6 +45,16 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define VOIP_OPUS_SEQ_STEP (VOIP_OPUS_RATE / 400) // FTE counts the sequence in 2.5 ms steps
 #define VOIP_OPUS_MIN_BITRATE 6000
 #define VOIP_OPUS_MAX_BITRATE 64000
+#define VOIP_RNNOISE_FRAME 480 // 10 ms, what RNNoise takes
+#define VOIP_LEVEL 2000.0f // how loud speech is made, root mean square of the samples, before cl_voip_micamp
+#define VOIP_LEVEL_MAX_GAIN 30.0f
+#define VOIP_LEVEL_SPEECH 0.85f // how sure RNNoise must be that it is speech
+#define VOIP_LEVEL_LOUDER 0.1f // how fast it follows speech that is louder and more quiet, per frame
+#define VOIP_LEVEL_QUIETER 0.05f
+#define VOIP_LEVEL_STEP 240 // 5 ms; the gain moves in a line over each
+#define VOIP_LEVEL_PEAK 26000.0f
+#define VOIP_LEVEL_RISE 1.15f // in a step at most
+#define VOIP_PREROLL 2 // frames from just before voice activation that are sent first
 #define VOIP_OPUS_MAX_PACKET (VOIP_OPUS_MAX_BITRATE / 400) // bytes in a 20 ms frame at the highest bitrate
 
 // FTEQW type and naming compatibility
@@ -61,6 +72,7 @@ void CL_SendClientCommand (qbool reliable, char *format, ...);
 static cvar_t s_inputdevice = { "s_inputdevice", "0" };                                // SDL device to use as microphone
 static cvar_t cl_voip_send = { "cl_voip_send", "0", CVAR_NOTFROMSERVER };                                  // Sends voice-over-ip data to the server whenever it is set.
 static cvar_t cl_voip_vad_threshhold = { "cl_voip_vad_threshhold", "15", CVAR_NOTFROMSERVER };             // This is the threshhold for voice-activation-detection when sending voip data.
+static cvar_t cl_voip_vad_speech = { "cl_voip_vad_speech", "0.85", CVAR_NOTFROMSERVER };                   // With Opus: how sure it must be that it is speech, 0-1, for voice activation
 static cvar_t cl_voip_vad_delay = { "cl_voip_vad_delay", "0.3", CVAR_NOTFROMSERVER };                      // Keeps sending voice data for this many seconds after voice activation would normally stop.
 static cvar_t cl_voip_capturingvol = { "cl_voip_capturingvol", "1" };                  // Multiplier applied while capturing, to avoid your audio from being heard by others.
 static cvar_t cl_voip_play = { "cl_voip_play", "1", CVAR_NONE, S_Voip_Play_Callback }; // Enables voip playback from other clients connected to server.
@@ -119,7 +131,11 @@ static struct
 	int enccodec;	/*codec we capture and send with*/
 	unsigned int encsamplerate;
 	unsigned int encframesize;
-	SpeexPreprocessState *preproc;	/*denoises and levels the capture, at the codec's rate and frame size*/
+	SpeexPreprocessState *preproc;	/*without RNNoise: denoises and levels the capture, at the codec's rate and frame size*/
+	DenoiseState *denoise;	/*RNNoise, for Opus only: it needs 48 kHz*/
+	float speechpower;	/*with RNNoise: how loud you speak, mean square of the samples*/
+	unsigned int speechframes;	/*that it is the mean of, until it is old enough to follow slowly*/
+	float gain;	/*the capture was last amplified with*/
 
 	unsigned char capturebuf[32768]; /*pending data*/
 	unsigned int capturepos;/*amount of pending data*/
@@ -129,6 +145,13 @@ static struct
 	float voiplevel;	/*your own voice level*/
 	unsigned int dumps;	/*trigger a new generation thing after a bit*/
 	unsigned int keeps;	/*for vad_delay*/
+
+	struct {
+		unsigned char data[1024];	/*as S_Voip_EncodeOpus wrote it*/
+		unsigned int bytes;
+	} preroll[VOIP_PREROLL];	/*the last Opus frames not sent, for when voice activation opens*/
+	unsigned int prerolls;
+	qbool online;	/*if what is captured can be sent, not just tested*/
 
 	void *driverctx;	/*capture driver context*/
 } voice;
@@ -315,7 +338,7 @@ static unsigned int S_CaptureDriverUpdate (void* driverContext, unsigned char* b
 	SDL_AudioStream *capture_stream = (SDL_AudioStream *)driverContext;
 	int available = SDL_GetAudioStreamAvailable (capture_stream);
 
-	if (available > minBytes) {
+	if (available >= minBytes) {
 		int got = SDL_GetAudioStreamData (capture_stream, buffer, maxBytes);
 		return got > 0 ? (unsigned int)got : 0;
 	}
@@ -323,7 +346,24 @@ static unsigned int S_CaptureDriverUpdate (void* driverContext, unsigned char* b
 	return 0;
 }
 
-// Opens the microphone, and the preprocessor that denoises and levels it, at the codec's rate and frame size
+// Closes what S_Voip_OpenCapture opened
+static void S_Voip_CloseCapture (void)
+{
+	if (voice.driverctx) {
+		S_CaptureDriverShutdown (voice.driverctx);
+		voice.driverctx = NULL;
+	}
+	if (voice.preproc) {
+		speex_preprocess_state_destroy (voice.preproc);
+		voice.preproc = NULL;
+	}
+	if (voice.denoise) {
+		rnnoise_destroy (voice.denoise);
+		voice.denoise = NULL;
+	}
+}
+
+// Opens the microphone, and what denoises and levels it, at the codec's rate and frame size
 static void S_Voip_OpenCapture (void)
 {
 	int on = 1;
@@ -332,28 +372,24 @@ static void S_Voip_OpenCapture (void)
 	voice.encsamplerate = voice.enccodec == VOIP_OPUS ? VOIP_OPUS_RATE : voice.speex.samplerate;
 	voice.encframesize = voice.enccodec == VOIP_OPUS ? VOIP_OPUS_FRAME : voice.speex.framesize;
 
-	voice.preproc = speex_preprocess_state_init (voice.encframesize, voice.encsamplerate);
-	if (!voice.preproc)
-		return;
-	speex_preprocess_ctl (voice.preproc, SPEEX_PREPROCESS_SET_DENOISE, &on);
-	speex_preprocess_ctl (voice.preproc, SPEEX_PREPROCESS_SET_AGC, &on);
+	if (voice.enccodec == VOIP_OPUS)
+		voice.denoise = rnnoise_create (NULL);
+	if (voice.denoise) {
+		voice.speechpower = 0;
+		voice.speechframes = 0;
+		voice.gain = 1;
+	}
+	else {
+		voice.preproc = speex_preprocess_state_init (voice.encframesize, voice.encsamplerate);
+		if (!voice.preproc)
+			return;
+		speex_preprocess_ctl (voice.preproc, SPEEX_PREPROCESS_SET_DENOISE, &on);
+		speex_preprocess_ctl (voice.preproc, SPEEX_PREPROCESS_SET_AGC, &on);
+	}
 
 	voice.driverctx = S_CaptureDriverInit (voice.encsamplerate);
-	if (!voice.driverctx) {
-		speex_preprocess_state_destroy (voice.preproc);
-		voice.preproc = NULL;
-	}
-}
-
-// Closes what S_Voip_OpenCapture opened
-static void S_Voip_CloseCapture (void)
-{
-	S_CaptureDriverShutdown (voice.driverctx);
-	voice.driverctx = NULL;
-	if (voice.preproc) {
-		speex_preprocess_state_destroy (voice.preproc);
-		voice.preproc = NULL;
-	}
+	if (!voice.driverctx)
+		S_Voip_CloseCapture ();
 }
 
 typedef struct voip_data_s {
@@ -566,6 +602,86 @@ void S_Voip_Parse (void)
 	S_Voip_Decode (sender, codec, gen, seq, data, bytes);
 }
 
+// Forgets what was captured before. What it still holds of that would be heard when sending starts again.
+static void S_Voip_ResetDenoise(void)
+{
+	DenoiseState *fresh;
+
+	if (voice.denoise && (fresh = rnnoise_create(NULL))) {
+		rnnoise_destroy(voice.denoise);
+		voice.denoise = fresh;
+	}
+}
+
+// Removes the noise from one Opus frame of the capture; returns how likely it is that it was speech, 0-1
+static float S_Voip_Denoise(short *pcm)
+{
+	float samples[VOIP_RNNOISE_FRAME];
+	float speech = 0, likely;
+	int i, j;
+
+	for (i = 0; i < VOIP_OPUS_FRAME; i += VOIP_RNNOISE_FRAME) {
+		for (j = 0; j < VOIP_RNNOISE_FRAME; j++) {
+			// inaudible; without it digital silence ends in denormals, which are slow
+			samples[j] = pcm[i + j] + (j & 1 ? 0.01f : -0.01f);
+		}
+		likely = rnnoise_process_frame(voice.denoise, samples, samples);
+		speech = max(speech, likely);
+		for (j = 0; j < VOIP_RNNOISE_FRAME; j++) {
+			pcm[i + j] = bound(-32768, samples[j], 32767);
+		}
+	}
+	return speech;
+}
+
+// Amplifies one Opus frame of the capture, so that your speech comes out equally loud whatever the microphone.
+// Only speech decides the gain it moves towards, so the first word after a pause isn't too loud.
+static void S_Voip_Level(short *pcm, qbool speech, float micamp)
+{
+	float power = 0, want, limit, step, f;
+	int i, j, peak;
+
+	if (micamp <= 0) {
+		memset(pcm, 0, VOIP_OPUS_FRAME * sizeof(pcm[0]));
+		voice.gain = 1;	// it has to have something to rise from
+		return;
+	}
+
+	if (speech) {
+		for (i = 0; i < VOIP_OPUS_FRAME; i++) {
+			power += (float)pcm[i] * pcm[i];
+		}
+		power /= VOIP_OPUS_FRAME;
+		voice.speechframes++;
+		// the first frames as they are, then about 0.2 s of speech to follow when it gets louder, 0.4 s when more quiet
+		voice.speechpower += (power - voice.speechpower) * max(power > voice.speechpower ? VOIP_LEVEL_LOUDER : VOIP_LEVEL_QUIETER, 1.0f / voice.speechframes);
+	}
+	want = voice.speechpower ? VOIP_LEVEL / sqrt(voice.speechpower) : 1;
+	want = bound(0.1f, want, VOIP_LEVEL_MAX_GAIN) * micamp;
+
+	for (i = 0; i < VOIP_OPUS_FRAME; i += VOIP_LEVEL_STEP) {
+		peak = 1;
+		for (j = i; j < i + VOIP_LEVEL_STEP; j++) {
+			peak = max(peak, abs(pcm[j]));
+		}
+		// for a frame that begins loud there was no time to come down
+		voice.gain = min(voice.gain, VOIP_LEVEL_PEAK / peak);
+		// the next step too, so that it is down when that begins
+		for (; j < min(i + 2 * VOIP_LEVEL_STEP, VOIP_OPUS_FRAME); j++) {
+			peak = max(peak, abs(pcm[j]));
+		}
+		limit = min(want, VOIP_LEVEL_PEAK / peak);
+		limit = min(limit, voice.gain * VOIP_LEVEL_RISE);
+		step = (limit - voice.gain) / VOIP_LEVEL_STEP;
+		for (j = i; j < i + VOIP_LEVEL_STEP; j++) {
+			voice.gain += step;
+			f = pcm[j] * voice.gain;
+			pcm[j] = bound(-VOIP_LEVEL_PEAK, f, VOIP_LEVEL_PEAK);
+		}
+		voice.gain = limit;
+	}
+}
+
 // One Speex frame of the capture into out, behind a length byte; returns the bytes used
 static unsigned int S_Voip_EncodeSpeex(short *pcm, unsigned char *out, unsigned int outsize)
 {
@@ -627,6 +743,43 @@ static void S_Voip_SendOpus(unsigned char clc, sizebuf_t *buf, unsigned char seq
 	}
 }
 
+// Keeps the last of the packets S_Voip_Transmit didn't send
+static void S_Voip_KeepPreroll(const unsigned char *packets, unsigned int bytes)
+{
+	unsigned int pos, len;
+
+	for (pos = 0; pos + 2 <= bytes; pos += len) {
+		len = 2 + (packets[pos] | (packets[pos + 1] << 8));
+		if (voice.prerolls == VOIP_PREROLL) {
+			voice.prerolls--;
+			memmove(voice.preroll, voice.preroll + 1, voice.prerolls * sizeof(voice.preroll[0]));
+		}
+		memcpy(voice.preroll[voice.prerolls].data, packets + pos, len);
+		voice.preroll[voice.prerolls].bytes = len;
+		voice.prerolls++;
+	}
+}
+
+// Sends the last of what was kept that leaves room for the packets after it, the first of which has seq
+static void S_Voip_SendPreroll(unsigned char clc, sizebuf_t *buf, unsigned char seq, int reserved)
+{
+	unsigned int i = 0;
+
+	if (buf) {
+		for (i = voice.prerolls; i > 0; i--) {
+			reserved += voice.preroll[i - 1].bytes + 3;
+			if (buf->maxsize - buf->cursize < reserved) {
+				break;
+			}
+		}
+	}
+	seq -= (voice.prerolls - i) * (VOIP_OPUS_FRAME / VOIP_OPUS_SEQ_STEP);
+	for (; i < voice.prerolls; i++, seq += VOIP_OPUS_FRAME / VOIP_OPUS_SEQ_STEP) {
+		S_Voip_SendOpus(clc, buf, seq, voice.preroll[i].data, voice.preroll[i].bytes);
+	}
+	voice.prerolls = 0;
+}
+
 // Called just prior to sending command to server
 void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 {
@@ -639,6 +792,10 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 	unsigned int samps;
 	unsigned int minroom;//in bytes, left in outbuf for another frame
 	float level, f;
+	float speech = 0;//likelihood
+	qbool heard = false;//a frame of speech
+	unsigned int heardpos = 0, heardsamps = 0;//in outbuf and captured, before the first such frame
+	qbool quiet;
 	float micamp = cl_voip_micamp.value;
 	qbool canwrite = buf && cl_voip_play.integer && (cls.fteprotocolextensions2 & FTE_PEXT2_VOICECHAT);
 	qbool voipsendenable = canwrite || cl_voip_test.integer;
@@ -651,13 +808,15 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 
 	voipsendenable = cl_voip_send.integer > 0;
 
-	if (voice.driverctx && voice.enccodec != S_Voip_Codec ()) {
-		/*the codec changed: capture again at its rate*/
+	if (voice.driverctx && (voice.enccodec != S_Voip_Codec () || (canwrite && !voice.online))) {
+		/*the codec changed: capture again at its rate. or it was only a test until now, which nobody else should hear*/
 		S_Voip_CloseCapture ();
 		voice.capturepos = 0;
+		voice.keeps = 0;
 		voice.wantsend = false;
 		voicevolumemod = 1;
 	}
+	voice.online = canwrite;
 
 	if (!voice.driverctx) {
 		voice.voiplevel = -1;
@@ -687,10 +846,12 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 		voice.wantsend = true;
 		if (!voice.capturepos) {	/*if we were actually still sending, it was probably only off for a single frame, in which case don't reset it*/
 			voice.dumps = 0;
+			voice.prerolls = 0;
 			voice.generation++;
 			voice.encsequence = 0;
 			speex_bits_reset (&voice.speex.encbits);
 			opus_encoder_ctl (voice.opus.encoder, OPUS_RESET_STATE);
+			S_Voip_ResetDenoise ();
 		}
 		else {
 			voice.capturepos += S_CaptureDriverUpdate (voice.driverctx, (unsigned char*)voice.capturebuf + voice.capturepos, 1, sizeof (voice.capturebuf) - voice.capturepos);
@@ -718,15 +879,29 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 	level = 0;
 	samps = 0;
 	for (encpos = 0, outpos = 0; voice.capturepos - encpos >= voice.encframesize * 2 && sizeof (outbuf) - outpos > minroom; encpos += voice.encframesize * 2) {
+		if (encpos && voice.capturepos - encpos < 2 * voice.encframesize * 2) {
+			break;	/*the last one waits, for each takes time*/
+		}
 		start = (short*)(voice.capturebuf + encpos);
 
-		speex_preprocess_run (voice.preproc, start);
+		if (voice.denoise) {
+			speech = S_Voip_Denoise (start);
+			S_Voip_Level (start, speech >= VOIP_LEVEL_SPEECH, micamp);
+		}
+		else {
+			speex_preprocess_run (voice.preproc, start);
+		}
 
 		for (i = 0; i < voice.encframesize; i++) {
-			f = start[i] * micamp;
+			f = voice.denoise ? start[i] : start[i] * micamp;
 			start[i] = bound (-32768, f, 32767);
 			f = (float)abs(start[i]);
 			level += f*f;
+		}
+		if (voice.denoise && speech >= cl_voip_vad_speech.value && !heard) {
+			heard = true;
+			heardpos = outpos;
+			heardsamps = samps;
 		}
 		samps += voice.encframesize;
 
@@ -745,19 +920,34 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 		float nl = (3000 * level) / (32767.0f * 32767 * samps);
 
 		voice.voiplevel = (voice.voiplevel * 7 + nl) / 8;
-		if (voice.voiplevel < cl_voip_vad_threshhold.integer && !(cl_voip_send.integer & 2)) {
-			/*try and dump it, it was too quiet, and they're not pressing +voip*/
+		quiet = voice.voiplevel < cl_voip_vad_threshhold.integer;
+		if (voice.denoise) {
+			/*knows speech from noise, and quiet speech counts too*/
+			quiet = !heard;
+		}
+		if (quiet && !(cl_voip_send.integer & 2)) {
+			/*try and dump it, it was too quiet or not speech, and they're not pressing +voip*/
 			if (voice.keeps > samps) {
 				/*but not instantly*/
 				voice.keeps -= samps;
 			}
 			else {
+				if (voice.enccodec == VOIP_OPUS)
+					S_Voip_KeepPreroll (outbuf, outpos);
 				outpos = 0;
 				voice.dumps += samps;
 				voice.keeps = 0;
 			}
 		}
 		else {
+			if (voice.denoise && !voice.keeps && !(cl_voip_send.integer & 2)) {
+				/*it opens at that frame, no more than the preroll is sent from before it*/
+				S_Voip_KeepPreroll (outbuf, heardpos);
+				outpos -= heardpos;
+				memmove (outbuf, outbuf + heardpos, outpos);
+				initseq += heardsamps / VOIP_OPUS_SEQ_STEP;
+				samps -= heardsamps;
+			}
 			voice.keeps = voice.encsamplerate * cl_voip_vad_delay.value;
 		}
 
@@ -770,6 +960,8 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 	}
 
 	if (voice.enccodec == VOIP_OPUS) {
+		if (outpos)
+			S_Voip_SendPreroll (clc, canwrite ? buf : NULL, initseq, outpos + 3 * (samps / voice.encframesize));
 		S_Voip_SendOpus (clc, canwrite ? buf : NULL, initseq, outbuf, outpos);
 		outpos = 0;	/*sent as packets of their own*/
 	}
@@ -850,6 +1042,7 @@ void S_Voip_RegisterCvars (void)
 	Cvar_SetCurrentGroup (CVAR_GROUP_SOUND);
 	Cvar_Register (&cl_voip_send);
 	Cvar_Register (&cl_voip_vad_threshhold);
+	Cvar_Register (&cl_voip_vad_speech);
 	Cvar_Register (&cl_voip_vad_delay);
 	Cvar_Register (&cl_voip_capturingvol);
 	Cvar_Register (&cl_voip_play);
@@ -878,10 +1071,10 @@ int S_Voip_Loudness(void)
 {
 	qbool ignorevad = cl_voip_showmeter.integer == 2;
 
-	if (voice.voiplevel > 100)
-		return 100;
 	if (!voice.driverctx || (!ignorevad && voice.dumps))
 		return -1;
+	if (voice.voiplevel > 100)
+		return 100;
 	return voice.voiplevel;
 }
 
@@ -900,7 +1093,10 @@ qbool S_Voip_Speaking(unsigned int plno)
 	}
 
 	if (plno == cl.playernum) {
-		return voice.voiplevel >= cl_voip_vad_threshhold.integer || (cl_voip_send.integer & 2);
+		if (voice.denoise && voice.voiplevel >= 0 && !voice.dumps) {
+			return true;
+		}
+		return (!voice.denoise && voice.voiplevel >= cl_voip_vad_threshhold.integer) || (cl_voip_send.integer & 2);
 	}
 
 	return plno < MAX_CLIENTS && voice.lastspoke[plno] > cls.realtime;
