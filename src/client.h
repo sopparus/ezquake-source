@@ -526,6 +526,7 @@ typedef struct
 	qbool		mvdrecording;		///< this is not real mvd recording, but just cut particular moment of mvd stream
 
 	sizebuf_t	demomessage;
+	sizebuf_t	demovoice;		// from voice packets, goes with the next demomessage
 
 	double      fps;
 	double      min_fps;
@@ -1079,6 +1080,12 @@ int CL_CalcNetStatistics(
 
 int CL_CalcNet (void);
 void CL_ParseServerMessage (void);
+#ifdef MVD_PEXT1_VOICEPACKETS
+void CL_ParseVoicePacket (void);
+qbool CL_VoicePackets (void);
+#else
+#define CL_VoicePackets() false
+#endif
 void CL_ParseFTEPrecache(void);
 void CL_PrecacheModelCollision(int index); // server index or a retained negative CSQC index
 void CL_NewTranslation (int slot);

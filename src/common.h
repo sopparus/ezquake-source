@@ -39,6 +39,10 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "cmd.h"
 #include "net.h"
 #include "protocol.h"
+
+#if defined(PROTOCOL_VERSION_MVD1) && defined(FTE_PEXT2_VOICECHAT) && !defined(MVD_PEXT1_VOICEPACKETS)
+#define MVD_PEXT1_VOICEPACKETS (1 << 11) // voice in packets of its own, see Netchan_TransmitVoice
+#endif
 #include "cmodel.h"
 #include "cmdline_params.h"
 #include "fs.h"

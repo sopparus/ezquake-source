@@ -196,6 +196,35 @@ void Netchan_OutOfBand (netsrc_t sock, netadr_t adr, int length, byte *data)
 
 /*
 ===============
+Netchan_TransmitVoice
+
+Sends voice at once instead of with the next game packet. Its header is as long as that of a
+sequenced packet, but the channel's sequence numbers aren't touched: one that gets lost or
+comes late is no packet loss to the game.
+===============
+*/
+void Netchan_TransmitVoice (netchan_t *chan, int length, byte *data)
+{
+	sizebuf_t send;
+	byte send_buf[MAX_MSGLEN + PACKET_HEADER];
+
+	SZ_Init (&send, send_buf, sizeof(send_buf));
+
+	MSG_WriteLong (&send, VOICE_PACKET);
+	MSG_WriteLong (&send, 0);
+#ifndef SERVERONLY
+	if (chan->sock == NS_CLIENT)
+		MSG_WriteShort (&send, chan->qport);
+#endif
+	SZ_Write (&send, data, length);
+
+	NET_SendPacket (chan->sock, send.cursize, send.data, chan->remote_address);
+
+	chan->cleartime = max(chan->cleartime, curtime) + send.cursize * chan->rate;
+}
+
+/*
+===============
 Netchan_OutOfBandPrint
 
 Sends a text message in an out-of-band datagram

@@ -3309,6 +3309,19 @@ struct
 	unsigned int write;
 } voice;
 
+#define VOICE_BUDGET 32000 /*bytes a second a client may send, and at once after a pause*/
+
+static qbool SV_VoiceWithinBudget(client_t *client, int bytes)
+{
+	client->voice_budget += max(0, curtime - client->voice_budget_time) * VOICE_BUDGET;
+	client->voice_budget = min(client->voice_budget, VOICE_BUDGET);
+	client->voice_budget_time = curtime;
+	if (client->voice_budget < bytes)
+		return false;
+	client->voice_budget -= bytes;
+	return true;
+}
+
 void SV_VoiceReadPacket(void)
 {
 	unsigned int vt = host_client->voice_target;
@@ -3321,7 +3334,8 @@ void SV_VoiceReadPacket(void)
 	/*read the data from the client*/
 	bytes = MSG_ReadShort();
 	ring = &voice.ring[voice.write & (VOICE_RING_SIZE-1)];
-	if (bytes > sizeof(ring->data) || curtime < host_client->lockedtill || !sv_voip.ival) {
+	if (bytes > sizeof(ring->data) || msg_readcount + bytes > net_message.cursize || curtime < host_client->lockedtill || !sv_voip.ival
+		|| !SV_VoiceWithinBudget(host_client, bytes + 48/*headers*/)) {
 		MSG_ReadSkip(bytes);
 		return;
 	}
@@ -3416,7 +3430,23 @@ void SV_VoiceInitClient(client_t *client)
 	client->voice_target = VT_TEAM;
 	client->voice_active = false;
 	client->voice_read = voice.write;
+	client->voice_budget = VOICE_BUDGET;
+	client->voice_budget_time = curtime;
 	memset(client->voice_mute, 0, sizeof(client->voice_mute));
+}
+
+/*whether voice goes in packets of its own, both ways*/
+static qbool SV_VoicePackets(client_t *client)
+{
+#ifdef MVD_PEXT1_VOICEPACKETS
+	return (client->mvdprotocolextensions1 & MVD_PEXT1_VOICEPACKETS) != 0
+#ifndef SERVERONLY
+		&& client->netchan.remote_address.type != NA_LOOPBACK
+#endif
+		;
+#else
+	return false;
+#endif
 }
 
 void SV_VoiceSendPacket(client_t *client, sizebuf_t *buf)
@@ -3432,7 +3462,7 @@ void SV_VoiceSendPacket(client_t *client, sizebuf_t *buf)
 
 	if (!(client->fteprotocolextensions2 & FTE_PEXT2_VOICECHAT))
 		return;
-	if (!client->voice_active || client->num_backbuf)
+	if (!client->voice_active || (client->num_backbuf && !SV_VoicePackets(client)))
 	{
 		client->voice_read = voice.write;
 		return;
@@ -3483,6 +3513,47 @@ void SV_VoiceSendPacket(client_t *client, sizebuf_t *buf)
 		client->voice_read++;
 	}
 }
+
+#ifdef MVD_PEXT1_VOICEPACKETS
+/*net_message is a VOICE_PACKET from client, read up to its voice messages*/
+void SV_VoiceReadPackets(client_t *client)
+{
+	if (client->state < cs_connected || !SV_VoicePackets(client))
+		return;
+
+	host_client = client;
+	while (!msg_badread && msg_readcount < net_message.cursize && MSG_ReadByte() == clc_voicechat)
+		SV_VoiceReadPacket();
+}
+
+/*what has come in goes out at once; a client whose rate is used up gets it with its next game packet*/
+void SV_VoiceSendPackets(void)
+{
+	byte data[MAX_MSGLEN];
+	sizebuf_t buf;
+	client_t *cl;
+	int i;
+
+	for (i = 0, cl = svs.clients; i < MAX_CLIENTS; i++, cl++)
+	{
+		if (cl->state < cs_connected || cl->voice_read == voice.write || !SV_VoicePackets(cl))
+			continue;
+		if (cl->state != cs_spawned)
+		{
+			/*still loading: it would only pile up*/
+			cl->voice_read = voice.write;
+			continue;
+		}
+		if (!Netchan_CanPacket(&cl->netchan))
+			continue;
+
+		SZ_Init(&buf, data, cl->netchan.message.maxsize);
+		SV_VoiceSendPacket(cl, &buf);
+		if (buf.cursize)
+			Netchan_TransmitVoice(&cl->netchan, buf.cursize, buf.data);
+	}
+}
+#endif
 
 void SV_Voice_Ignore_f(void)
 {
