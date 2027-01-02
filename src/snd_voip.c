@@ -58,7 +58,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 static void S_Voip_Play_Callback (cvar_t *var, char *string, qbool *cancel);
 void CL_SendClientCommand (qbool reliable, char *format, ...);
 
-static cvar_t s_inputdevice = { "s_inputdevice", "0" };                                // SDL device to use as microphone
+static cvar_t s_inputdevice = { "s_inputdevice", "0", CVAR_NOTFROMSERVER };            // SDL device to use as microphone
 static cvar_t cl_voip_send = { "cl_voip_send", "0", CVAR_NOTFROMSERVER };                                  // Sends voice-over-ip data to the server whenever it is set.
 static cvar_t cl_voip_vad_threshhold = { "cl_voip_vad_threshhold", "15", CVAR_NOTFROMSERVER };             // This is the threshhold for voice-activation-detection when sending voip data.
 static cvar_t cl_voip_vad_delay = { "cl_voip_vad_delay", "0.3", CVAR_NOTFROMSERVER };                      // Keeps sending voice data for this many seconds after voice activation would normally stop.
@@ -131,6 +131,7 @@ static struct
 	unsigned int keeps;	/*for vad_delay*/
 
 	void *driverctx;	/*capture driver context*/
+	int inputdevice;	/*s_inputdevice when it was opened*/
 } voice;
 
 static qbool S_Voip_InitSpeex (void)
@@ -264,6 +265,10 @@ static void *S_CaptureDriverInit (int sampleRate)
 	SDL_SetHint (SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "64");
 
 	target_device = S_SDL_AudioDevice (s_inputdevice.integer, true);
+	if (target_device == SDL_AUDIO_DEVICE_DEFAULT_RECORDING && s_inputdevice.integer) {
+		Com_Printf ("sound: no input device %d, using the default\n", s_inputdevice.integer);
+		Cvar_Set (&s_inputdevice, "0");
+	}
 
 	capture_stream = SDL_OpenAudioDeviceStream (target_device, &desired, NULL, NULL);
 	if (!capture_stream) {
@@ -275,7 +280,7 @@ static void *S_CaptureDriverInit (int sampleRate)
 				Com_Printf ("sound: failure again, aborting...\n");
 				return NULL;
 			}
-			Cvar_LatchedSet (&s_inputdevice, "0");
+			Cvar_Set (&s_inputdevice, "0");
 		} else {
 			return NULL;
 		}
@@ -339,6 +344,7 @@ static void S_Voip_OpenCapture (void)
 	speex_preprocess_ctl (voice.preproc, SPEEX_PREPROCESS_SET_AGC, &on);
 
 	voice.driverctx = S_CaptureDriverInit (voice.encsamplerate);
+	voice.inputdevice = s_inputdevice.integer;
 	if (!voice.driverctx) {
 		speex_preprocess_state_destroy (voice.preproc);
 		voice.preproc = NULL;
@@ -651,10 +657,11 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 
 	voipsendenable = cl_voip_send.integer > 0;
 
-	if (voice.driverctx && voice.enccodec != S_Voip_Codec ()) {
-		/*the codec changed: capture again at its rate*/
+	if (voice.driverctx && (voice.enccodec != S_Voip_Codec () || voice.inputdevice != s_inputdevice.integer)) {
+		/*the codec or the microphone changed: capture again*/
 		S_Voip_CloseCapture ();
 		voice.capturepos = 0;
+		voice.keeps = 0;
 		voice.wantsend = false;
 		voicevolumemod = 1;
 	}
@@ -848,6 +855,7 @@ static void S_Voip_Volume_f(void)
 void S_Voip_RegisterCvars (void)
 {
 	Cvar_SetCurrentGroup (CVAR_GROUP_SOUND);
+	Cvar_Register (&s_inputdevice);
 	Cvar_Register (&cl_voip_send);
 	Cvar_Register (&cl_voip_vad_threshhold);
 	Cvar_Register (&cl_voip_vad_delay);
