@@ -1434,7 +1434,8 @@ void CL_SendCmd(void)
 	}
 
 #ifdef FTE_PEXT2_VOICECHAT
-	S_Voip_Transmit(clc_voicechat, &buf);
+	if (!CL_VoicePackets())
+		S_Voip_Transmit(clc_voicechat, &buf);
 #endif
 
 	cl.frames[cls.netchan.outgoing_sequence & UPDATE_MASK].sentsize = buf.cursize + 8;    // 8 = PACKET_HEADER
