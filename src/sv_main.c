@@ -3498,6 +3498,10 @@ static void SV_ReadPackets (void)
 				continue;
 			if (cl->netchan.remote_address.port != net_from.port)
 			{
+#ifdef MVD_PEXT1_VOICEPACKETS
+				if (*(int *)net_message.data == VOICE_PACKET)
+					continue; // only a game packet tells that the port is new
+#endif
 				Con_DPrintf ("SV_ReadPackets: fixing up a translated port\n");
 				cl->netchan.remote_address.port = net_from.port;
 			}
@@ -3507,6 +3511,14 @@ static void SV_ReadPackets (void)
 
 		if (i == MAX_CLIENTS)
 			continue;
+
+#ifdef MVD_PEXT1_VOICEPACKETS
+		if (*(int *)net_message.data == VOICE_PACKET)
+		{
+			SV_VoiceReadPackets (cl);
+			continue;
+		}
+#endif
 
 		// ok, we know who sent this packet, but do we need to delay executing it?
 		if (cl->delay > 0)
@@ -3818,6 +3830,9 @@ void SV_Frame (double time1)
 
 	// get packets
 	SV_ReadPackets ();
+#ifdef MVD_PEXT1_VOICEPACKETS
+	SV_VoiceSendPackets ();
+#endif
 
 	// move autonomous things around if enough time has passed
 	if (!sv.paused) {
@@ -4185,6 +4200,9 @@ void SV_InitLocal (void)
 #endif
 #ifdef MVD_PEXT1_HIDDEN_MESSAGES
 	svs.mvdprotocolextension1 |= MVD_PEXT1_HIDDEN_MESSAGES;
+#endif
+#ifdef MVD_PEXT1_VOICEPACKETS
+	svs.mvdprotocolextension1 |= MVD_PEXT1_VOICEPACKETS;
 #endif
 
 	Info_SetValueForStarKey (svs.info, "*version", SERVER_NAME " " SERVER_VERSION, svs.info_size);

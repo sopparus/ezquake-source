@@ -602,6 +602,10 @@ unsigned int CL_SupportedMVDExtensions1(void)
 	}
 #endif
 
+#ifdef MVD_PEXT1_VOICEPACKETS
+	extensions_supported |= MVD_PEXT1_VOICEPACKETS;
+#endif
+
 	return extensions_supported;
 }
 #endif
@@ -709,6 +713,9 @@ static void CL_PextList_f(void)
 #endif
 #ifdef MVD_PEXT1_HIDDEN_MESSAGES
 		{ MVD_PEXT1_HIDDEN_MESSAGES, "MVD_PEXT1_HIDDEN_MESSAGES" },
+#endif
+#ifdef MVD_PEXT1_VOICEPACKETS
+		{ MVD_PEXT1_VOICEPACKETS, "MVD_PEXT1_VOICEPACKETS" },
 #endif
 		{ 0, NULL }
 	};
@@ -1886,6 +1893,55 @@ qbool CL_GetMessage (void)
 	return true;
 }
 
+#ifdef MVD_PEXT1_VOICEPACKETS
+// Whether voice goes in packets of its own, both ways
+qbool CL_VoicePackets(void)
+{
+	return !cls.demoplayback && cls.state >= ca_connected && (cls.mvdprotocolextensions1 & MVD_PEXT1_VOICEPACKETS)
+		&& cls.netchan.remote_address.type != NA_LOOPBACK;
+}
+
+// Whether the server may not have got a voicetarg command yet
+static qbool CL_VoiceTargetPending(void)
+{
+	static const char command[] = "voicetarg";
+	const int len = sizeof(command) - 1;
+	int i;
+
+	for (i = 0; i + len <= cls.netchan.message.cursize; i++) {
+		if (!strncasecmp((char *)cls.netchan.message.data + i, command, len))
+			return true;
+	}
+	for (i = 0; i + len <= cls.netchan.reliable_length; i++) {
+		if (!strncasecmp((char *)cls.netchan.reliable_buf + i, command, len))
+			return true;
+	}
+	return false;
+}
+
+// Called every frame: what the microphone has goes at once, not with the next move
+static void CL_SendVoice(void)
+{
+	static double checked;
+	byte data[1024];
+	sizebuf_t buf;
+
+	if (!CL_VoicePackets() || fabs(curtime - checked) < 0.002) {
+		return;
+	}
+	checked = curtime;
+	if (CL_VoiceTargetPending()) {
+		return;	// it must not reach those who are no longer meant to hear it
+	}
+
+	SZ_Init(&buf, data, sizeof(data));
+	S_Voip_Transmit(clc_voicechat, &buf);
+	if (buf.cursize) {
+		Netchan_TransmitVoice(&cls.netchan, buf.cursize, buf.data);
+	}
+}
+#endif
+
 static void CL_ReadPackets(void)
 {
 	if (cls.nqdemoplayback) 
@@ -1916,6 +1972,15 @@ static void CL_ReadPackets(void)
 			Com_DPrintf("%s: sequenced packet without connection\n", NET_AdrToString(net_from));
 			continue;
 		}
+
+#ifdef MVD_PEXT1_VOICEPACKETS
+		if (!cls.demoplayback && *(int *)net_message.data == VOICE_PACKET)
+		{
+			if (CL_VoicePackets())
+				CL_ParseVoicePacket();
+			continue;
+		}
+#endif
 
 		if (cls.mvdplayback) 
 		{
@@ -3024,6 +3089,10 @@ void CL_Frame(double time)
 			}
 		}
 	}
+
+#ifdef MVD_PEXT1_VOICEPACKETS
+	CL_SendVoice();
+#endif
 
 	{
 		// chat icons
