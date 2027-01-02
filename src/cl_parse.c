@@ -4844,12 +4844,49 @@ void CL_ParseServerMessage (void)
 	if (cls.demorecording)
 	{
 		// Write the gathered changes to the demo file.
-		if (cls.demomessage.cursize)
+		if (cls.demomessage.cursize) {
+#ifdef MVD_PEXT1_VOICEPACKETS
+			if (cls.demovoice.cursize) {
+				SZ_Write(&cls.demomessage, cls.demovoice.data, cls.demovoice.cursize);
+				SZ_Clear(&cls.demovoice);
+			}
+#endif
 			CL_WriteDemoMessage (&cls.demomessage);
+		}
 	}
 
 	CL_SetSolidEntities ();
 }
+
+#ifdef MVD_PEXT1_VOICEPACKETS
+// net_message is a VOICE_PACKET
+void CL_ParseVoicePacket (void)
+{
+	static byte demovoice[MAX_MSGLEN];
+	int start;
+
+	if (!cls.demorecording || !cls.demovoice.data) {
+		SZ_Init (&cls.demovoice, demovoice, sizeof(demovoice));
+	}
+
+	MSG_BeginReading ();
+	MSG_ReadLong ();
+	MSG_ReadLong ();
+	while (msg_readcount < net_message.cursize) {
+		start = msg_readcount;
+		if (MSG_ReadByte () != svc_fte_voicechat) {
+			break;
+		}
+		S_Voip_Parse ();
+		if (msg_badread) {
+			break;
+		}
+		if (cls.demorecording && cls.demovoice.cursize + msg_readcount - start <= cls.demovoice.maxsize) {
+			SZ_Write (&cls.demovoice, net_message.data + start, msg_readcount - start);
+		}
+	}
+}
+#endif
 
 static void CL_DemoMessageBufferOverflow(struct sizebuf_s* buf, int length)
 {
