@@ -86,7 +86,7 @@ static cvar_t cl_voip_showmeter = { "cl_voip_showmeter", "1" };                 
 static cvar_t cl_voip_showmeter_x = { "cl_voip_showmeter_x", "0" };                    // horizontal coordinate
 static cvar_t cl_voip_showmeter_y = { "cl_voip_showmeter_y", "0" };                    // vertical coordinate
 static cvar_t cl_voip_codec = { "cl_voip_codec", "1", CVAR_NOTFROMSERVER };            // 0: speex, 1: opus
-static cvar_t cl_voip_bitrate = { "cl_voip_bitrate", "24000", CVAR_NOTFROMSERVER };    // Opus bits per second
+static cvar_t cl_voip_bitrate = { "cl_voip_bitrate", "32000", CVAR_NOTFROMSERVER };    // Opus bits per second; less leaves out the highest frequencies
 static cvar_t cl_voip_test = { "cl_voip_test", "0", CVAR_NOTFROMSERVER };              // Hear your own voice locally
 static cvar_t cl_voip_demo_tracked = { "cl_voip_demo_tracked", "0" };                  // MVD/QTV: play team voice only when it was sent to the tracked player
 
