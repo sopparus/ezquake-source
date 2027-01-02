@@ -465,6 +465,8 @@ typedef struct client_s
 	unsigned int voice_read;	/*place in ring*/
 	unsigned char voice_mute[MAX_CLIENTS/8];
 	qbool voice_active;
+	double voice_budget;	/*bytes it may send now, and when that was*/
+	double voice_budget_time;
 	enum
 	{
 		/*note - when recording an mvd, only 'all' will be received by non-spectating viewers. all other chat will only be heard when spectating the receiver(or sender) of said chat*/
@@ -1139,6 +1141,10 @@ double SV_ClientAntilagRewindMsec (client_t *cl);	// ms sv_antilag rewinds the w
 #ifdef FTE_PEXT2_VOICECHAT
 void SV_VoiceInitClient(client_t *client);
 void SV_VoiceSendPacket(client_t *client, sizebuf_t *buf);
+#ifdef MVD_PEXT1_VOICEPACKETS
+void SV_VoiceReadPackets(client_t *client);
+void SV_VoiceSendPackets(void);
+#endif
 #endif
 
 //

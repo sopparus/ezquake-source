@@ -194,6 +194,75 @@ void Netchan_OutOfBand (netsrc_t sock, netadr_t adr, int length, byte *data)
 		NET_SendPacket (sock, send.cursize, send.data, adr);
 }
 
+#ifndef SERVERONLY
+#define MAX_BACKUP  200
+#else
+#define	MAX_BACKUP	400
+#endif
+
+/*
+===============
+Netchan_TransmitVoice
+
+Sends voice at once instead of with the next game packet. Its header is as long as that of a
+sequenced packet, but it has a number of its own in place of the acknowledgement: one that gets
+lost or comes late is no packet loss to the game.
+===============
+*/
+void Netchan_TransmitVoice (netchan_t *chan, int length, byte *data)
+{
+	sizebuf_t send;
+	byte send_buf[MAX_MSGLEN + PACKET_HEADER];
+
+	SZ_Init (&send, send_buf, sizeof(send_buf));
+
+	MSG_WriteLong (&send, VOICE_PACKET);
+	MSG_WriteLong (&send, ++chan->voice_outgoing);
+#ifndef SERVERONLY
+	if (chan->sock == NS_CLIENT)
+		MSG_WriteShort (&send, chan->qport);
+#endif
+	SZ_Write (&send, data, length);
+
+	NET_SendPacket (chan->sock, send.cursize, send.data, chan->remote_address);
+
+	chan->cleartime = max(chan->cleartime, curtime) + send.cursize * chan->rate;
+}
+
+/*
+===============
+Netchan_ProcessVoice
+
+net_message is a VOICE_PACKET, read up to its number. False if a later one is here already: what
+was said before must not be heard after.
+===============
+*/
+qbool Netchan_ProcessVoice (netchan_t *chan, int number)
+{
+	if ((int)((unsigned int)number - (unsigned int)chan->voice_incoming) <= 0)
+		return false;
+
+	chan->voice_incoming = number;
+	return true;
+}
+
+/*
+===============
+Netchan_VoiceRoom
+
+Bytes that Netchan_TransmitVoice can send now and still leave the next game packet its turn
+===============
+*/
+int Netchan_VoiceRoom (netchan_t *chan)
+{
+	double room = MAX_BACKUP - 1 - PACKET_HEADER;
+
+	if (chan->cleartime > curtime)
+		room -= (chan->cleartime - curtime) / chan->rate;
+
+	return bound (0, room, MAX_MSGLEN);
+}
+
 /*
 ===============
 Netchan_OutOfBandPrint
@@ -248,11 +317,6 @@ Netchan_CanPacket
 Returns true if the bandwidth choke isn't active
 ================
 */
-#ifndef SERVERONLY
-#define MAX_BACKUP  200
-#else
-#define	MAX_BACKUP	400
-#endif
 qbool Netchan_CanPacket (netchan_t *chan)
 {
 #ifndef SERVERONLY
