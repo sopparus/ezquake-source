@@ -46,6 +46,14 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define VOIP_OPUS_MIN_BITRATE 6000
 #define VOIP_OPUS_MAX_BITRATE 64000
 #define VOIP_RNNOISE_FRAME 480 // 10 ms, what RNNoise takes
+#define VOIP_LEVEL 2000.0f // how loud speech is made, root mean square of the samples, before cl_voip_micamp
+#define VOIP_LEVEL_MAX_GAIN 30.0f
+#define VOIP_LEVEL_SPEECH 0.85f // how sure RNNoise must be that it is speech
+#define VOIP_LEVEL_LOUDER 0.1f // how fast it follows speech that is louder and more quiet, per frame
+#define VOIP_LEVEL_QUIETER 0.05f
+#define VOIP_LEVEL_STEP 240 // 5 ms; the gain moves in a line over each
+#define VOIP_LEVEL_PEAK 26000.0f
+#define VOIP_LEVEL_RISE 1.15f // in a step at most
 #define VOIP_PREROLL 2 // frames from just before voice activation that are sent first
 #define VOIP_OPUS_MAX_PACKET (VOIP_OPUS_MAX_BITRATE / 400) // bytes in a 20 ms frame at the highest bitrate
 
@@ -119,8 +127,11 @@ static struct
 	int enccodec;	/*codec we capture and send with*/
 	unsigned int encsamplerate;
 	unsigned int encframesize;
-	SpeexPreprocessState *preproc;	/*levels the capture, and denoises it without RNNoise, at the codec's rate and frame size*/
+	SpeexPreprocessState *preproc;	/*without RNNoise: denoises and levels the capture, at the codec's rate and frame size*/
 	DenoiseState *denoise;	/*RNNoise, for Opus only: it needs 48 kHz*/
+	float speechpower;	/*with RNNoise: how loud you speak, mean square of the samples*/
+	unsigned int speechframes;	/*that it is the mean of, until it is old enough to follow slowly*/
+	float gain;	/*the capture was last amplified with*/
 
 	unsigned char capturebuf[32768]; /*pending data*/
 	unsigned int capturepos;/*amount of pending data*/
@@ -327,37 +338,13 @@ static unsigned int S_CaptureDriverUpdate (void* driverContext, unsigned char* b
 	return 0;
 }
 
-// Opens the microphone, and the preprocessor that denoises and levels it, at the codec's rate and frame size
-static void S_Voip_OpenCapture (void)
-{
-	int on = 1;
-
-	voice.enccodec = S_Voip_Codec ();
-	voice.encsamplerate = voice.enccodec == VOIP_OPUS ? VOIP_OPUS_RATE : voice.speex.samplerate;
-	voice.encframesize = voice.enccodec == VOIP_OPUS ? VOIP_OPUS_FRAME : voice.speex.framesize;
-
-	voice.preproc = speex_preprocess_state_init (voice.encframesize, voice.encsamplerate);
-	if (!voice.preproc)
-		return;
-	speex_preprocess_ctl (voice.preproc, SPEEX_PREPROCESS_SET_DENOISE, &on);
-	speex_preprocess_ctl (voice.preproc, SPEEX_PREPROCESS_SET_AGC, &on);
-
-	voice.driverctx = S_CaptureDriverInit (voice.encsamplerate);
-	if (!voice.driverctx) {
-		speex_preprocess_state_destroy (voice.preproc);
-		voice.preproc = NULL;
-	}
-	else if (voice.enccodec == VOIP_OPUS && (voice.denoise = rnnoise_create (NULL))) {
-		on = 0;
-		speex_preprocess_ctl (voice.preproc, SPEEX_PREPROCESS_SET_DENOISE, &on);
-	}
-}
-
 // Closes what S_Voip_OpenCapture opened
 static void S_Voip_CloseCapture (void)
 {
-	S_CaptureDriverShutdown (voice.driverctx);
-	voice.driverctx = NULL;
+	if (voice.driverctx) {
+		S_CaptureDriverShutdown (voice.driverctx);
+		voice.driverctx = NULL;
+	}
 	if (voice.preproc) {
 		speex_preprocess_state_destroy (voice.preproc);
 		voice.preproc = NULL;
@@ -366,6 +353,35 @@ static void S_Voip_CloseCapture (void)
 		rnnoise_destroy (voice.denoise);
 		voice.denoise = NULL;
 	}
+}
+
+// Opens the microphone, and what denoises and levels it, at the codec's rate and frame size
+static void S_Voip_OpenCapture (void)
+{
+	int on = 1;
+
+	voice.enccodec = S_Voip_Codec ();
+	voice.encsamplerate = voice.enccodec == VOIP_OPUS ? VOIP_OPUS_RATE : voice.speex.samplerate;
+	voice.encframesize = voice.enccodec == VOIP_OPUS ? VOIP_OPUS_FRAME : voice.speex.framesize;
+
+	if (voice.enccodec == VOIP_OPUS)
+		voice.denoise = rnnoise_create (NULL);
+	if (voice.denoise) {
+		voice.speechpower = 0;
+		voice.speechframes = 0;
+		voice.gain = 1;
+	}
+	else {
+		voice.preproc = speex_preprocess_state_init (voice.encframesize, voice.encsamplerate);
+		if (!voice.preproc)
+			return;
+		speex_preprocess_ctl (voice.preproc, SPEEX_PREPROCESS_SET_DENOISE, &on);
+		speex_preprocess_ctl (voice.preproc, SPEEX_PREPROCESS_SET_AGC, &on);
+	}
+
+	voice.driverctx = S_CaptureDriverInit (voice.encsamplerate);
+	if (!voice.driverctx)
+		S_Voip_CloseCapture ();
 }
 
 typedef struct voip_data_s {
@@ -562,6 +578,54 @@ static float S_Voip_Denoise(short *pcm)
 		}
 	}
 	return speech;
+}
+
+// Amplifies one Opus frame of the capture, so that your speech comes out equally loud whatever the microphone.
+// Only speech decides the gain it moves towards, so the first word after a pause isn't too loud.
+static void S_Voip_Level(short *pcm, qbool speech, float micamp)
+{
+	float power = 0, want, limit, step, f;
+	int i, j, peak;
+
+	if (micamp <= 0) {
+		memset(pcm, 0, VOIP_OPUS_FRAME * sizeof(pcm[0]));
+		voice.gain = 1;	// it has to have something to rise from
+		return;
+	}
+
+	if (speech) {
+		for (i = 0; i < VOIP_OPUS_FRAME; i++) {
+			power += (float)pcm[i] * pcm[i];
+		}
+		power /= VOIP_OPUS_FRAME;
+		voice.speechframes++;
+		// the first frames as they are, then about 0.2 s of speech to follow when it gets louder, 0.4 s when more quiet
+		voice.speechpower += (power - voice.speechpower) * max(power > voice.speechpower ? VOIP_LEVEL_LOUDER : VOIP_LEVEL_QUIETER, 1.0f / voice.speechframes);
+	}
+	want = voice.speechpower ? VOIP_LEVEL / sqrt(voice.speechpower) : 1;
+	want = bound(0.1f, want, VOIP_LEVEL_MAX_GAIN) * micamp;
+
+	for (i = 0; i < VOIP_OPUS_FRAME; i += VOIP_LEVEL_STEP) {
+		peak = 1;
+		for (j = i; j < i + VOIP_LEVEL_STEP; j++) {
+			peak = max(peak, abs(pcm[j]));
+		}
+		// for a frame that begins loud there was no time to come down
+		voice.gain = min(voice.gain, VOIP_LEVEL_PEAK / peak);
+		// the next step too, so that it is down when that begins
+		for (; j < min(i + 2 * VOIP_LEVEL_STEP, VOIP_OPUS_FRAME); j++) {
+			peak = max(peak, abs(pcm[j]));
+		}
+		limit = min(want, VOIP_LEVEL_PEAK / peak);
+		limit = min(limit, voice.gain * VOIP_LEVEL_RISE);
+		step = (limit - voice.gain) / VOIP_LEVEL_STEP;
+		for (j = i; j < i + VOIP_LEVEL_STEP; j++) {
+			voice.gain += step;
+			f = pcm[j] * voice.gain;
+			pcm[j] = bound(-VOIP_LEVEL_PEAK, f, VOIP_LEVEL_PEAK);
+		}
+		voice.gain = limit;
+	}
 }
 
 // One Speex frame of the capture into out, behind a length byte; returns the bytes used
@@ -768,11 +832,14 @@ void S_Voip_Transmit (unsigned char clc, sizebuf_t *buf)
 
 		if (voice.denoise) {
 			speech = S_Voip_Denoise (start);
+			S_Voip_Level (start, speech >= VOIP_LEVEL_SPEECH, micamp);
 		}
-		speex_preprocess_run (voice.preproc, start);
+		else {
+			speex_preprocess_run (voice.preproc, start);
+		}
 
 		for (i = 0; i < voice.encframesize; i++) {
-			f = start[i] * micamp;
+			f = voice.denoise ? start[i] : start[i] * micamp;
 			start[i] = bound (-32768, f, 32767);
 			f = (float)abs(start[i]);
 			level += f*f;

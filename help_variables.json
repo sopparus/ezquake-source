@@ -2800,7 +2800,8 @@
       "default": "2",
       "desc": "Amplifies your microphone when using voip.",
       "group-id": "32",
-      "type": "integer"
+      "remarks": "With Opus your speech is first made equally loud whatever the microphone, and then amplified by this. 0 sends silence.",
+      "type": "float"
     },
     "cl_voip_play": {
       "default": "1",
